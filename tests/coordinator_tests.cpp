@@ -493,6 +493,39 @@ void test_bad_packets_are_counted_and_dropped() {
     CHECK(f.coordinator.tasks().size() == 1);
 }
 
+void test_a_time_past_year_9999_is_malformed() {
+    TEST("a packet whose UTC time is in the year 10000 is malformed, and its event never reaches the feed");
+
+    // Written in 9999, but at -01:00 it is 10000-01-01T00:59:59Z, which no
+    // OTF-1 timestamp can say. libotf1 refuses it, so the coordinator never
+    // takes it into its picture or passes it on to the ledger.
+    const std::string kPastTheEnd = "9999-12-31T23:59:59-01:00";
+    const std::string kStamped = "\"timestamp\":\"" + formatTimestamp(kT0) + "\"";
+    const std::string kLate = "\"timestamp\":\"" + kPastTheEnd + "\"";
+    const auto restamped = [&](std::string text) {
+        const auto at = text.find(kStamped);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) text.replace(at, kStamped.size(), kLate);
+        return text;
+    };
+
+    TimeMs parsed = 0;
+    CHECK(!parseTimestamp(kPastTheEnd, parsed));
+
+    Offered f;
+    f.coordinator.receive(restamped(encode(snapshot("B7", kT0, 1))), kT0);
+    f.coordinator.receive(restamped(completionEvent("A1", "T-1", kT0)), kT0);
+    CHECK_EQ(f.coordinator.summary().malformedPackets, std::uint64_t(2));
+    CHECK_EQ(f.coordinator.nodes().size(), std::size_t(1));  // B7 never reported in
+    CHECK(f.coordinator.feed().empty());
+    CHECK(phase(f.coordinator, "T-1") == TaskPhase::Offered);
+
+    // The last instant a four-digit year can say is still a time, and is
+    // written back exactly as it was read.
+    CHECK(parseTimestamp("9999-12-31T23:59:59.999Z", parsed));
+    CHECK_EQ(formatTimestamp(parsed), std::string("9999-12-31T23:59:59.999Z"));
+}
+
 void test_conflicts_are_reported_not_acted_on() {
     TEST("a node doing work it was not given is reported, and nothing is reassigned");
 
@@ -531,5 +564,6 @@ void runCoordinatorTests() {
     test_an_old_status_cannot_roll_the_picture_back();
     test_a_node_that_drops_its_task_has_failed_it();
     test_bad_packets_are_counted_and_dropped();
+    test_a_time_past_year_9999_is_malformed();
     test_conflicts_are_reported_not_acted_on();
 }
