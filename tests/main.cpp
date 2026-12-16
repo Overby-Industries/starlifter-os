@@ -18,6 +18,7 @@ int main() {
     runCoordinatorTests();
     runFleetTests();
     runLedgerFeedTests();
+    runJournalTests();
 
     std::printf("\n%d checks, %d failures\n", check::checks(), check::failures());
     return check::failures() == 0 ? 0 : 1;

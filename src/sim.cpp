@@ -1,6 +1,7 @@
 #include "starlifter/sim.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 
 namespace starlifter::sim {
@@ -75,8 +76,21 @@ WorkOutcome SimulatedPod::outcome() const {
 // --------------------------------------------------------------------------
 // FleetSim
 
-FleetSim::FleetSim(CoordinatorConfig config, TimeMs start, TimeMs tickMs)
-    : coordinator_(std::move(config)), now_(start), tickMs_(tickMs) {
+namespace {
+
+std::unique_ptr<JournalStore> orInMemory(std::unique_ptr<JournalStore> journal) {
+    return journal ? std::move(journal) : std::make_unique<MemoryJournal>();
+}
+
+}  // namespace
+
+FleetSim::FleetSim(CoordinatorConfig config, TimeMs start, TimeMs tickMs,
+                   std::unique_ptr<JournalStore> journal)
+    : config_(config),
+      journal_(orInMemory(std::move(journal))),
+      coordinator_(std::move(config), *journal_),
+      now_(start),
+      tickMs_(tickMs) {
     if (tickMs_ <= 0) throw std::invalid_argument("FleetSim: tick must be positive");
 }
 
@@ -103,6 +117,40 @@ void FleetSim::degradeAt(TimeMs at, const std::string& nodeId) {
     scheduled_.push_back({at, Injection::Degrade, nodeId, {}});
 }
 
+void FleetSim::restartCoordinatorAt(TimeMs at, TimeMs downForMs, Recovery recovery) {
+    if (downForMs < 0) throw std::invalid_argument("FleetSim: negative downtime");
+    pendingRestarts_.push_back({at, at + downForMs, recovery});
+}
+
+void FleetSim::superviseCoordinator() {
+    for (auto it = pendingRestarts_.begin(); it != pendingRestarts_.end();) {
+        if (!it->stopped && it->at <= now_) {
+            it->stopped = true;
+            down_ = true;
+        }
+        if (!it->stopped || it->until > now_) {
+            ++it;
+            continue;
+        }
+        // Start again. Nothing of the stopped coordinator is carried over
+        // but what is in its journal.
+        JournalReplay replay;
+        if (it->recovery == Recovery::FromJournal) {
+            std::optional<JournaledCoordinator> restored =
+                JournaledCoordinator::restore(config_, *journal_, &replay);
+            if (!restored) throw std::runtime_error("FleetSim: restore failed: " + replay.error);
+            coordinator_ = std::move(*restored);
+        } else {
+            journal_->truncate(0);
+            coordinator_ = JournaledCoordinator(config_, *journal_);
+            replay.ok = true;
+        }
+        restarts_.push_back(replay);
+        down_ = false;
+        it = pendingRestarts_.erase(it);
+    }
+}
+
 const Node& FleetSim::node(const std::string& id) const { return *members_.at(id).node; }
 
 SimulatedPod& FleetSim::pod(const std::string& id) { return *members_.at(id).pod; }
@@ -119,16 +167,19 @@ void FleetSim::carry(Member& member, bool toCoordinator, const std::string& pack
 }
 
 void FleetSim::step() {
+    // 0. The coordinator stops, or starts again, if it is due to.
+    superviseCoordinator();
+
     // 1. The world acts: scheduled work arrives, scheduled faults strike.
     for (std::size_t i = 0; i < scheduled_.size();) {
-        if (scheduled_[i].at > now_) {
+        if (scheduled_[i].at > now_ || (down_ && scheduled_[i].kind == Injection::Submit)) {
             ++i;
             continue;
         }
         const Scheduled item = scheduled_[i];
         scheduled_.erase(scheduled_.begin() + static_cast<std::ptrdiff_t>(i));
         switch (item.kind) {
-            case Injection::Submit: coordinator_.submit(item.task); break;
+            case Injection::Submit: coordinator_.submit(item.task, now_); break;
             case Injection::SafeMode: members_.at(item.nodeId).pod->enterSafeMode(); break;
             case Injection::Degrade: members_.at(item.nodeId).pod->degrade(); break;
         }
@@ -139,7 +190,8 @@ void FleetSim::step() {
         const InFlight item = inFlight_.begin()->second;
         inFlight_.erase(inFlight_.begin());
         if (item.toCoordinator) {
-            coordinator_.receive(item.packet, now_);
+            if (down_) ++lost_;
+            else coordinator_.receive(item.packet, now_);
         } else {
             members_.at(item.nodeId).node->receive(item.packet, now_);
         }
@@ -152,7 +204,8 @@ void FleetSim::step() {
             carry(entry.second, true, packet);
         }
     }
-    for (const Outgoing& outgoing : coordinator_.tick(now_)) {
+    const std::vector<Outgoing> sent = down_ ? std::vector<Outgoing>{} : coordinator_.tick(now_);
+    for (const Outgoing& outgoing : sent) {
         wireLog_.push_back(outgoing.packet);
         if (outgoing.destination.empty()) {
             for (auto& entry : members_) carry(entry.second, false, outgoing.packet);
