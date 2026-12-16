@@ -152,6 +152,18 @@ public:
     // how a second vehicle gets sent.
     const std::set<std::string>& conflicts() const { return conflicts_; }
 
+    // The coordinator's whole state as text, and back. A coordinator that
+    // loads what another saved behaves exactly as that one would have: the
+    // same packets, in the same order, from the same inputs. The journal
+    // uses this to replace a long run of records with one snapshot
+    // (journal.hpp). The configuration is not included; load into a
+    // coordinator made with the same one.
+    //
+    // loadState() changes nothing, and says why, if the text is not a
+    // state this version saved.
+    std::string saveState() const;
+    bool loadState(const std::string& text, std::string* error = nullptr);
+
 private:
     // Where a source's packets stand in its own order: by the time it says
     // it sent them, then by its sequence number. Timestamp first, so a node

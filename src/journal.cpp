@@ -7,6 +7,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <iterator>
 #include <cstring>
 #include <filesystem>
 #include <system_error>
@@ -15,6 +16,7 @@
 #ifdef _WIN32
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -28,10 +30,12 @@ constexpr const char* kFormat = "starlifter-coordinator-journal 1";
 // is there is not a header being written, it is damage.
 constexpr std::size_t kLongestHeader = 64;
 
-constexpr const char* kKinds[] = {"begin", "submit", "receive", "tick"};
+// In the order of JournalRecord::Kind.
+constexpr const char* kKinds[] = {"begin", "submit", "receive", "tick", "snapshot"};
+constexpr int kKindCount = static_cast<int>(std::size(kKinds));
 
 bool kindFrom(const std::string& text, JournalRecord::Kind& out) {
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kKindCount; ++i) {
         if (text == kKinds[i]) {
             out = static_cast<JournalRecord::Kind>(i);
             return true;
@@ -216,6 +220,10 @@ JournalReading readJournal(const std::string& bytes) {
             reading.error = where + ": a tick record with a payload";
             return reading;
         }
+        if (header.kind == JournalRecord::Kind::Snapshot && reading.records.size() != 1) {
+            reading.error = where + ": a snapshot anywhere but straight after begin";
+            return reading;
+        }
         reading.records.push_back({header.kind, header.now, bytes.substr(payloadAt, header.length)});
         at = payloadAt + header.length + 1;
         reading.intactBytes = at;
@@ -251,6 +259,12 @@ bool MemoryJournal::read(std::string& out) {
 
 bool MemoryJournal::truncate(std::size_t length) {
     if (length < bytes_.size()) bytes_.resize(length);
+    return true;
+}
+
+bool MemoryJournal::replace(const std::string& bytes) {
+    if (refuseWrites) return false;
+    bytes_ = bytes;
     return true;
 }
 
@@ -328,11 +342,68 @@ bool FileJournal::truncate(std::size_t length) {
     return true;
 }
 
+namespace {
+
+bool syncFile(std::FILE* file) {
+#ifdef _WIN32
+    return _commit(_fileno(file)) == 0;
+#else
+    return fsync(fileno(file)) == 0;
+#endif
+}
+
+// On POSIX a rename is only durable once the directory holding it is synced.
+void syncDirectoryOf(const std::string& path) {
+#ifndef _WIN32
+    std::string directory = std::filesystem::path(path).parent_path().string();
+    if (directory.empty()) directory = ".";
+    const int fd = ::open(directory.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        ::fsync(fd);
+        ::close(fd);
+    }
+#else
+    (void)path;
+#endif
+}
+
+}  // namespace
+
+bool FileJournal::replace(const std::string& bytes) {
+    const std::string temporary = path_ + ".compacting";
+    std::FILE* file = std::fopen(temporary.c_str(), "wb");
+    if (file == nullptr) {
+        error_ = "cannot open " + temporary + ": " + std::strerror(errno);
+        return false;
+    }
+    const bool written = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size() &&
+                         std::fflush(file) == 0 && syncFile(file);
+    const int writeErrno = errno;
+    std::fclose(file);
+    std::error_code ignored;
+    if (!written) {
+        error_ = "cannot write " + temporary + ": " + std::strerror(writeErrno);
+        std::filesystem::remove(temporary, ignored);
+        return false;
+    }
+    close();  // the next append opens the new file
+    std::error_code error;
+    std::filesystem::rename(temporary, path_, error);
+    if (error) {
+        error_ = "cannot rename " + temporary + " over " + path_ + ": " + error.message();
+        std::filesystem::remove(temporary, ignored);
+        return false;
+    }
+    syncDirectoryOf(path_);
+    return true;
+}
+
 // --------------------------------------------------------------------------
 // The coordinator
 
-JournaledCoordinator::JournaledCoordinator(CoordinatorConfig config, JournalStore& store)
-    : config_(config), coordinator_(std::move(config)), store_(&store) {}
+JournaledCoordinator::JournaledCoordinator(CoordinatorConfig config, JournalStore& store,
+                                           JournalOptions options)
+    : config_(config), coordinator_(std::move(config)), store_(&store), options_(options) {}
 
 bool JournaledCoordinator::record(JournalRecord::Kind kind, TimeMs now, const std::string& payload) {
     if (!opened_) {
@@ -346,6 +417,23 @@ bool JournaledCoordinator::record(JournalRecord::Kind kind, TimeMs now, const st
         ++unrecorded_;
         return false;
     }
+    ++recordsSinceCompaction_;
+    return true;
+}
+
+bool JournaledCoordinator::compact(TimeMs now) {
+    if (!opened_) return true;  // nothing written yet: nothing to shorten
+    const std::string compacted =
+        encodeRecord({JournalRecord::Kind::Begin, now, describeConfig(config_)}) +
+        encodeRecord({JournalRecord::Kind::Snapshot, now, coordinator_.saveState()});
+    // Count from here either way: a store that cannot compact now is asked
+    // again after as many records more, not on every tick.
+    recordsSinceCompaction_ = 0;
+    if (!store_->replace(compacted)) {
+        ++compactionFailures_;
+        return false;
+    }
+    ++compactions_;
     return true;
 }
 
@@ -365,12 +453,17 @@ std::vector<Outgoing> JournaledCoordinator::tick(TimeMs now) {
     // still -- sends nothing, marks no one lost -- rather than act on a
     // history that a restart would not reproduce.
     if (!record(JournalRecord::Kind::Tick, now, "")) return {};
-    return coordinator_.tick(now);
+    std::vector<Outgoing> out = coordinator_.tick(now);
+    if (options_.compactAfterRecords > 0 && recordsSinceCompaction_ >= options_.compactAfterRecords) {
+        compact(now);
+    }
+    return out;
 }
 
 std::optional<JournaledCoordinator> JournaledCoordinator::restore(CoordinatorConfig config,
                                                                   JournalStore& store,
-                                                                  JournalReplay* report) {
+                                                                  JournalReplay* report,
+                                                                  JournalOptions options) {
     JournalReplay local;
     JournalReplay& replay = report != nullptr ? *report : local;
     replay = {};
@@ -386,7 +479,7 @@ std::optional<JournaledCoordinator> JournaledCoordinator::restore(CoordinatorCon
         return std::nullopt;
     }
 
-    JournaledCoordinator restored(config, store);
+    JournaledCoordinator restored(config, store, options);
     if (!reading.records.empty()) {
         const std::string expected = describeConfig(config);
         if (reading.records.front().payload != expected) {
@@ -401,6 +494,15 @@ std::optional<JournaledCoordinator> JournaledCoordinator::restore(CoordinatorCon
         const JournalRecord& record = reading.records[i];
         switch (record.kind) {
             case JournalRecord::Kind::Begin: break;  // readJournal allows only the first
+            case JournalRecord::Kind::Snapshot: {    // and this only second
+                std::string why;
+                if (!restored.coordinator_.loadState(record.payload, &why)) {
+                    replay.error = "record 2: a snapshot that does not load: " + why;
+                    return std::nullopt;
+                }
+                replay.fromSnapshot = true;
+                break;
+            }
             case JournalRecord::Kind::Submit: {
                 Packet packet;
                 std::string why;
@@ -429,6 +531,7 @@ std::optional<JournaledCoordinator> JournaledCoordinator::restore(CoordinatorCon
         }
     }
     replay.records = replay.submits + replay.receives + replay.ticks;
+    restored.recordsSinceCompaction_ = replay.records;
 
     if (reading.tornTail) {
         // A record the crash cut short was never acted on. Cut it off, so the

@@ -85,10 +85,11 @@ std::unique_ptr<JournalStore> orInMemory(std::unique_ptr<JournalStore> journal) 
 }  // namespace
 
 FleetSim::FleetSim(CoordinatorConfig config, TimeMs start, TimeMs tickMs,
-                   std::unique_ptr<JournalStore> journal)
+                   std::unique_ptr<JournalStore> journal, JournalOptions journalOptions)
     : config_(config),
+      journalOptions_(journalOptions),
       journal_(orInMemory(std::move(journal))),
-      coordinator_(std::move(config), *journal_),
+      coordinator_(std::move(config), *journal_, journalOptions),
       now_(start),
       tickMs_(tickMs) {
     if (tickMs_ <= 0) throw std::invalid_argument("FleetSim: tick must be positive");
@@ -137,12 +138,12 @@ void FleetSim::superviseCoordinator() {
         JournalReplay replay;
         if (it->recovery == Recovery::FromJournal) {
             std::optional<JournaledCoordinator> restored =
-                JournaledCoordinator::restore(config_, *journal_, &replay);
+                JournaledCoordinator::restore(config_, *journal_, &replay, journalOptions_);
             if (!restored) throw std::runtime_error("FleetSim: restore failed: " + replay.error);
             coordinator_ = std::move(*restored);
         } else {
             journal_->truncate(0);
-            coordinator_ = JournaledCoordinator(config_, *journal_);
+            coordinator_ = JournaledCoordinator(config_, *journal_, journalOptions_);
             replay.ok = true;
         }
         restarts_.push_back(replay);

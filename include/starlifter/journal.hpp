@@ -37,18 +37,34 @@
 //
 //     <kind> <now> <length>\n<payload>\n
 //
-// kind is begin, submit, receive or tick. A begin record opens the journal
-// and holds the coordinator's configuration, because the same inputs under a
-// different configuration are a different history. A submit's payload is the
-// task as OTF-1, carried in an assignment packet addressed to the coordinator
-// itself, so this repository still has no codec of its own. A receive's
-// payload is the packet exactly as it arrived, valid or not, since a
-// malformed packet is counted too. A tick has no payload. The length prefix
-// lets a payload hold any bytes, and lets a record cut short by a crash be
-// told from one that is damaged.
+// kind is begin, snapshot, submit, receive or tick. A begin record opens the
+// journal and holds the coordinator's configuration, because the same inputs
+// under a different configuration are a different history. A snapshot, if
+// there is one, comes straight after it and holds the coordinator's whole
+// state (Coordinator::saveState()); the records after it are replayed on
+// top. A submit's payload is the task as OTF-1, carried in an assignment
+// packet addressed to the coordinator itself, so this repository still has
+// no codec of its own. A receive's payload is the packet exactly as it
+// arrived, valid or not, since a malformed packet is counted too. A tick has
+// no payload. The length prefix lets a payload hold any bytes, and lets a
+// record cut short by a crash be told from one that is damaged.
 //
-// Not built: compaction. A journal grows with every packet the coordinator
-// hears, and replay time grows with it.
+// Compaction keeps the journal short. Every input adds a record, so left
+// alone a journal, and the time a restart takes, would grow without limit.
+// Once enough records have built up, the coordinator replaces the whole
+// journal with two records: begin, and a snapshot of its state as it stands.
+// The store swaps the new journal in as one step (FileJournal writes it
+// beside the old one and renames it over), so a crash during compaction
+// leaves either the old journal or the new one, never part of either. A
+// snapshot loads into exactly the coordinator that saved it, so a restart
+// from a compacted journal gives the same coordinator as one from the full
+// history.
+//
+// What still grows is the state itself: every task ever submitted, the
+// public feed of completed-work events, and the record of which events have
+// been seen, which keeps a re-sent event from being counted twice. It grows
+// with the work done, not with every status and tick, and a snapshot keeps
+// it whole.
 
 #include <cstddef>
 #include <cstdint>
@@ -76,6 +92,10 @@ public:
     // Keep only the first `length` bytes: drops a record a crash cut short,
     // or, with 0, starts the journal again from nothing.
     virtual bool truncate(std::size_t length) = 0;
+
+    // Replace the whole journal with `bytes`, as one step: afterwards it
+    // holds either what it held before or `bytes`, even across a crash.
+    virtual bool replace(const std::string& bytes) = 0;
 };
 
 // A journal held in memory. For tests and the simulator.
@@ -84,6 +104,7 @@ public:
     bool append(const std::string& record) override;
     bool read(std::string& out) override;
     bool truncate(std::size_t length) override;
+    bool replace(const std::string& bytes) override;
 
     const std::string& bytes() const { return bytes_; }
 
@@ -96,7 +117,8 @@ private:
 
 // A journal kept in a file. Each append is flushed and synced to the device
 // before it returns, so a record that append() reported written survives a
-// power cut.
+// power cut. replace() writes the new journal to path + ".compacting",
+// syncs it, and renames it over the old one.
 class FileJournal : public JournalStore {
 public:
     explicit FileJournal(std::string path);
@@ -107,6 +129,7 @@ public:
     bool append(const std::string& record) override;
     bool read(std::string& out) override;
     bool truncate(std::size_t length) override;
+    bool replace(const std::string& bytes) override;
 
     const std::string& path() const { return path_; }
     const std::string& error() const { return error_; }  // the last failure
@@ -121,7 +144,7 @@ private:
 
 // One record, decoded.
 struct JournalRecord {
-    enum class Kind { Begin, Submit, Receive, Tick };
+    enum class Kind { Begin, Submit, Receive, Tick, Snapshot };
     Kind kind = Kind::Tick;
     TimeMs now = 0;
     std::string payload;
@@ -155,14 +178,23 @@ struct JournalReplay {
     std::size_t submits = 0;
     std::size_t receives = 0;
     std::size_t ticks = 0;
+    bool fromSnapshot = false;     // it started from a snapshot, then replayed the rest
     bool droppedTornTail = false;  // a record cut short was cut off the store
+};
+
+struct JournalOptions {
+    // Compact once this many records have been written since the journal was
+    // last compacted (or begun). 0 never compacts. Compaction runs at the end
+    // of a tick, after the tick's work is done.
+    std::size_t compactAfterRecords = 1000;
 };
 
 class JournaledCoordinator {
 public:
     // A coordinator with nothing behind it. The journal is opened by the
     // first input. `store` must outlive this object; it should be empty.
-    JournaledCoordinator(CoordinatorConfig config, JournalStore& store);
+    JournaledCoordinator(CoordinatorConfig config, JournalStore& store,
+                         JournalOptions options = {});
 
     // Rebuild a coordinator from what `store` holds and carry on writing to
     // it. An empty store gives a fresh coordinator. Nothing is restored, and
@@ -170,7 +202,8 @@ public:
     // under a different configuration.
     static std::optional<JournaledCoordinator> restore(CoordinatorConfig config,
                                                        JournalStore& store,
-                                                       JournalReplay* report = nullptr);
+                                                       JournalReplay* report = nullptr,
+                                                       JournalOptions options = {});
 
     // The same three inputs as Coordinator's, each journaled first.
     // submit() also takes the time, which the journal records.
@@ -184,14 +217,28 @@ public:
     // Inputs not acted on because the journal would not take them.
     std::uint64_t unrecorded() const { return unrecorded_; }
 
+    // Replace the journal with begin and a snapshot of the coordinator as it
+    // stands. Done automatically as JournalOptions says; callable at any
+    // time. If the store cannot replace the journal, the old one stays and
+    // keeps being appended to, which is still correct, only longer.
+    bool compact(TimeMs now);
+
+    std::uint64_t compactions() const { return compactions_; }
+    std::uint64_t compactionFailures() const { return compactionFailures_; }
+    std::size_t recordsSinceCompaction() const { return recordsSinceCompaction_; }
+
 private:
     bool record(JournalRecord::Kind kind, TimeMs now, const std::string& payload);
 
     CoordinatorConfig config_;
     Coordinator coordinator_;
     JournalStore* store_;
+    JournalOptions options_;
     bool opened_ = false;  // the begin record is written
     std::uint64_t unrecorded_ = 0;
+    std::size_t recordsSinceCompaction_ = 0;
+    std::uint64_t compactions_ = 0;
+    std::uint64_t compactionFailures_ = 0;
 };
 
 // The configuration as the begin record holds it. Exposed for tests.

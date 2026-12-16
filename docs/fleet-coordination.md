@@ -270,6 +270,28 @@ inputs under a different `maxAttempts` are a different history. A submitted
 task is stored as OTF-1, in an assignment addressed to the coordinator
 itself, so the fleet layer still has no codec of its own.
 
+Left alone, the journal would grow with every status and tick, and so would
+the time a restart takes. So every `compactAfterRecords` records (1,000 by
+default) the coordinator replaces its journal with two records: `begin`,
+with the configuration, and `snapshot`, with its whole state written out by
+`Coordinator::saveState`. A restart loads the snapshot with `loadState` and
+replays only what came after it. The snapshot holds everything the
+coordinator would otherwise rebuild by replay, down to each node's latest
+stamp and each task's offer deadline and excluded nodes, so a restart from
+it is the same as a restart from the full history. Tasks in it are OTF-1,
+as in a `submit` record. "In doubt" is never stored, because it is worked
+out from a node's silence whenever it is asked; a snapshot that claims it is
+refused.
+
+Compaction must not lose the journal it replaces. The new journal is
+written to a file beside the old one, synced, and renamed over it, and on
+POSIX the directory is synced too. A crash before the rename leaves the old
+journal whole and a stray `.compacting` file that the next compaction writes
+over; a crash after it leaves the new one. A compaction that cannot be
+written changes nothing, is counted, and is tried again after as many
+records more. A snapshot anywhere but straight after `begin`, or one that
+does not load, makes the journal damaged.
+
 While a coordinator is down, nodes carry on exactly as they do when their
 links fail (principle 3), and work submitted to it waits. When it is back
 its first tick marks every node it has not heard from lost, which moves no
@@ -359,6 +381,10 @@ Each of these is listed under "Not Built Yet" in the [README](../README.md).
 | A crash between deciding and sending is a lost packet | `tests/journal_tests.cpp`: "offers journaled but never sent are recovered as lost offers, without a timer" |
 | A record cut short is dropped; damage is refused | `tests/journal_tests.cpp`: a journal cut at every byte restores to its last whole record; damaged and mismatched journals are refused and left alone |
 | Nothing is acted on that is not on record | `tests/journal_tests.cpp`: "an input the journal cannot take is not acted on" |
+| A restart from a snapshot is a restart from the full history | `tests/journal_tests.cpp`: "a coordinator restarted from a compacted journal is the one the full history gives", compacting after 1, 7, 100 and 1,000 records, restarting at four instants, and down for two minutes; CI repeats it with the journal in a file |
+| A compacted journal stays short | `tests/journal_tests.cpp`: "a compacted journal stays short however long the coordinator runs" |
+| A snapshot keeps the whole picture | `tests/coordinator_tests.cpp`: "a saved state keeps every part of the coordinator's picture, and refuses a stored doubt"; `tests/journal_tests.cpp`: "a coordinator's saved state loads back exactly, and damaged state is refused" |
+| Compaction never loses the journal | `tests/journal_tests.cpp`: "a compaction that cannot be written leaves the old journal whole, and a half-written one is ignored"; "a snapshot is accepted only straight after begin, and only if it loads" |
 | An event feed is recorded once, dated when it happened, and checkable | `tests/ledger_feed_tests.cpp`: a real feed from a fleet with an outage and a fault is published, stamped and verified; replaying it records nothing twice |
 | An altered event, or a lifted token, does not verify | `tests/ledger_feed_tests.cpp`: "a stamped event that was altered, or a token lifted from another, does not verify" |
 | The decoder and the schema agree | In `telemetry-protocol`, where the codec lives: its C++ tests and `tools/differential.py` |
