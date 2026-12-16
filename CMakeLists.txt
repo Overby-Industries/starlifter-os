@@ -35,6 +35,7 @@ add_library(starlifter STATIC
     src/coordinator.cpp
     src/sim.cpp
     src/ledger_feed.cpp
+    src/journal.cpp
 )
 
 add_library(starlifter::starlifter ALIAS starlifter)
@@ -73,6 +74,7 @@ add_executable(starlifter_tests
     tests/coordinator_tests.cpp
     tests/fleet_tests.cpp
     tests/ledger_feed_tests.cpp
+    tests/journal_tests.cpp
 )
 target_link_libraries(starlifter_tests PRIVATE starlifter)
 if(MSVC)

@@ -39,3 +39,4 @@ void runNodeTests();
 void runCoordinatorTests();
 void runFleetTests();
 void runLedgerFeedTests();
+void runJournalTests();

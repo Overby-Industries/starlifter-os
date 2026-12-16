@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "starlifter/coordinator.hpp"
+#include "starlifter/journal.hpp"
 #include "starlifter/local_control.hpp"
 #include "starlifter/node.hpp"
 
@@ -77,9 +78,18 @@ struct NodeSpec {
     LinkConfig link;
 };
 
+// How a coordinator comes back after it stops.
+enum class Recovery {
+    FromJournal,  // replays its journal: the coordinator a real restart should give
+    FromNothing   // starts empty: what a restart gave before there was a journal
+};
+
 class FleetSim {
 public:
-    FleetSim(CoordinatorConfig config, TimeMs start, TimeMs tickMs);
+    // The coordinator journals every input to `journal`, or to a journal in
+    // memory if none is given.
+    FleetSim(CoordinatorConfig config, TimeMs start, TimeMs tickMs,
+             std::unique_ptr<JournalStore> journal = nullptr);
 
     void addNode(const NodeSpec& spec);
 
@@ -88,19 +98,32 @@ public:
     void safeModeAt(TimeMs at, const std::string& nodeId);
     void degradeAt(TimeMs at, const std::string& nodeId);
 
+    // The coordinator stops at `at`, before it does anything that step. For
+    // `downForMs` nothing reaches it, it sends nothing and work submitted to
+    // it waits. Then it starts again as `recovery` says. A downtime of 0 is a
+    // restart between one step and the next.
+    void restartCoordinatorAt(TimeMs at, TimeMs downForMs,
+                              Recovery recovery = Recovery::FromJournal);
+
     void step();
     void runUntil(TimeMs end);
 
     TimeMs now() const { return now_; }
-    Coordinator& coordinator() { return coordinator_; }
-    const Coordinator& coordinator() const { return coordinator_; }
+
+    // While the coordinator is down, this is its picture as it stood when it
+    // stopped. It is only read: every input goes through the journal.
+    const Coordinator& coordinator() const { return coordinator_.coordinator(); }
+    bool coordinatorRunning() const { return !down_; }
+    const JournalStore& journal() const { return *journal_; }
+    const std::vector<JournalReplay>& restarts() const { return restarts_; }
+    std::uint64_t coordinatorUnrecorded() const { return coordinator_.unrecorded(); }
     const Node& node(const std::string& id) const;
     SimulatedPod& pod(const std::string& id);
 
     // Every packet put on the wire, in transmission order, including those
     // an outage then swallowed. One OTF-1 packet per entry.
     const std::vector<std::string>& wireLog() const { return wireLog_; }
-    std::uint64_t packetsLost() const { return lost_; }
+    std::uint64_t packetsLost() const { return lost_; }  // to outages, or to a coordinator that is down
 
 private:
     struct Member {
@@ -123,9 +146,22 @@ private:
         std::string packet;
     };
 
-    void carry(Member& member, bool toCoordinator, const std::string& packet);
+    struct Restart {
+        TimeMs at;
+        TimeMs until;
+        Recovery recovery;
+        bool stopped = false;
+    };
 
-    Coordinator coordinator_;
+    void carry(Member& member, bool toCoordinator, const std::string& packet);
+    void superviseCoordinator();
+
+    CoordinatorConfig config_;
+    std::unique_ptr<JournalStore> journal_;
+    JournaledCoordinator coordinator_;
+    std::vector<Restart> pendingRestarts_;
+    std::vector<JournalReplay> restarts_;
+    bool down_ = false;
     TimeMs now_;
     TimeMs tickMs_;
     std::map<std::string, Member> members_;

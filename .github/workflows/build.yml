@@ -58,6 +58,23 @@ jobs:
       - name: Validate every packet against the OTF-1 schema
         run: python telemetry-protocol/tools/validate.py fleet.otf1.jsonl feed.otf1.jsonl
 
+      # A coordinator restarted from its journal between one step and the next
+      # must change nothing: the wire log has to match the unbroken run's byte
+      # for byte. This one keeps its journal in a file, so the restart reads it
+      # back from disk.
+      - name: A restart from the journal changes nothing
+        run: |
+          ./build/starlifter_fleet_sim --quiet --restart-at 70 --journal coordinator.journal --log restarted.otf1.jsonl
+          cmp fleet.otf1.jsonl restarted.otf1.jsonl
+
+      # Down for two minutes mid-run, it must come back with no task done twice
+      # and no conflicts (the simulation exits non-zero if either happens), and
+      # everything on the wire must still be valid OTF-1.
+      - name: A coordinator down for two minutes recovers from its journal
+        run: |
+          ./build/starlifter_fleet_sim --quiet --restart-at 70 --down-for 120 --journal down.journal --log down.otf1.jsonl --feed down-feed.otf1.jsonl
+          python telemetry-protocol/tools/validate.py down.otf1.jsonl down-feed.otf1.jsonl
+
       # The coordinator's event feed is the public record. Record it in a
       # ledger, and check that what comes back is still OTF-1, that it verifies
       # against the ledger, and that an altered event does not.
