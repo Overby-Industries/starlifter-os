@@ -89,6 +89,20 @@ jobs:
           cmp full-down.otf1.jsonl short-down.otf1.jsonl
           cmp full-down-feed.otf1.jsonl short-down-feed.otf1.jsonl
 
+      # Retiring lets the coordinator forget finished tasks, keeping only their
+      # ids. It must change nothing the fleet or the public sees: the same
+      # packets and the same feed, with or without a restart, and from a
+      # compacted journal too.
+      - name: Retiring finished tasks changes nothing on the wire or in the feed
+        run: |
+          ./build/starlifter_fleet_sim --quiet --retire-after 60 --log retiring.otf1.jsonl --feed retiring-feed.otf1.jsonl
+          cmp fleet.otf1.jsonl retiring.otf1.jsonl
+          cmp feed.otf1.jsonl retiring-feed.otf1.jsonl
+
+          ./build/starlifter_fleet_sim --quiet --retire-after 60 --restart-at 150 --journal retiring.journal --compact-every 7 --log retiring-restarted.otf1.jsonl --feed retiring-restarted-feed.otf1.jsonl
+          cmp fleet.otf1.jsonl retiring-restarted.otf1.jsonl
+          cmp feed.otf1.jsonl retiring-restarted-feed.otf1.jsonl
+
       # The coordinator's event feed is the public record. Record it in a
       # ledger, and check that what comes back is still OTF-1, that it verifies
       # against the ledger, and that an altered event does not.

@@ -18,7 +18,10 @@ namespace starlifter {
 
 namespace {
 
-constexpr const char* kStateFormat = "starlifter-coordinator-state 1";
+// Version 2 added when each task finished and the retired tasks. Version 1
+// is still read: it came from a coordinator that never retired anything.
+constexpr const char* kStateFormat = "starlifter-coordinator-state 2";
+constexpr const char* kStateFormatV1 = "starlifter-coordinator-state 1";
 
 class Writer {
 public:
@@ -263,6 +266,7 @@ std::string Coordinator::saveState() const {
         w.integer(task.acceptBy);
         w.integer(task.attempts);
         writeStrings(w, task.excluded);
+        w.integer(task.finishedAt);
         w.newline();
     }
 
@@ -279,6 +283,11 @@ std::string Coordinator::saveState() const {
     w.unsignedInteger(stale_);
     w.unsignedInteger(ignored_);
     w.newline();
+
+    writeStrings(w, std::vector<std::string>(retired_.begin(), retired_.end()));
+    w.integer(retiredCompleted_);
+    w.integer(retiredFailed_);
+    w.newline();
     return w.out_;
 }
 
@@ -287,11 +296,15 @@ bool Coordinator::loadState(const std::string& text, std::string* error) {
         if (error != nullptr) *error = why;
         return false;
     };
-    const std::string header = std::string(kStateFormat) + '\n';
-    if (text.compare(0, header.size(), header) != 0) {
-        return refuse("not a coordinator state this version saved");
-    }
-    const std::string body = text.substr(header.size());
+    const auto startsWith = [&](const char* format) {
+        const std::string header = std::string(format) + '\n';
+        return text.compare(0, header.size(), header) == 0;
+    };
+    int version = 0;
+    if (startsWith(kStateFormat)) version = 2;
+    else if (startsWith(kStateFormatV1)) version = 1;
+    else return refuse("not a coordinator state this version saved");
+    const std::string body = text.substr(text.find('\n') + 1);
     Reader r(body);
 
     // Build the new state to one side, so a failure leaves this one as it was.
@@ -339,6 +352,7 @@ bool Coordinator::loadState(const std::string& text, std::string* error) {
         task.acceptBy = r.integer("an offer deadline");
         task.attempts = static_cast<int>(r.integer("a number of attempts", 0, 1 << 30));
         task.excluded = readStrings(r, "an excluded node");
+        if (version >= 2) task.finishedAt = r.integer("when a task finished");
         if (!r.failed() && !loaded.taskIndex_.emplace(task.task.id, loaded.tasks_.size()).second) {
             r.fail("task " + task.task.id + " appears twice");
         }
@@ -358,6 +372,23 @@ bool Coordinator::loadState(const std::string& text, std::string* error) {
     loaded.malformed_ = r.unsignedInteger("the malformed count");
     loaded.stale_ = r.unsignedInteger("the stale count");
     loaded.ignored_ = r.unsignedInteger("the ignored count");
+
+    if (version >= 2) {
+        for (std::string& id : readStrings(r, "a retired task")) {
+            if (!r.failed() && loaded.taskIndex_.count(id) != 0) {
+                r.fail("task " + id + " is both retired and kept");
+            }
+            loaded.retired_.insert(std::move(id));
+        }
+        loaded.retiredCompleted_ =
+            static_cast<int>(r.integer("the retired completed count", 0, 1 << 30));
+        loaded.retiredFailed_ = static_cast<int>(r.integer("the retired failed count", 0, 1 << 30));
+        if (!r.failed() && static_cast<std::size_t>(loaded.retiredCompleted_) +
+                                   static_cast<std::size_t>(loaded.retiredFailed_) !=
+                               loaded.retired_.size()) {
+            r.fail("retired counts that do not match the retired tasks");
+        }
+    }
 
     if (r.failed()) return refuse(r.error());
     if (!r.atEnd()) return refuse("there is more after the end of the state");

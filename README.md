@@ -30,11 +30,11 @@ What is here:
 | OTF-1 | `telemetry-protocol/` (submodule) | The wire format and libotf1, its C++ implementation |
 | Fleet agent | `include/starlifter/node.hpp` | Runs on a vehicle: reports status, answers offers, keeps working out of contact |
 | Local control seam | `include/starlifter/local_control.hpp` | The line between fleet software and a vehicle's own control |
-| Coordinator | `include/starlifter/coordinator.hpp` | Fleet-wide state, contact supervision, task scheduler |
+| Coordinator | `include/starlifter/coordinator.hpp` | Fleet-wide state, contact supervision, task scheduler; an hour after a task finishes it keeps only the task's id |
 | Simulator | `include/starlifter/sim.hpp`, `sim/main.cpp` | Coordinator, nodes and delayed, interruptible links on a simulated clock |
 | Ledger recording | `include/starlifter/ledger_feed.hpp`, `sim/publish.cpp` | Records the event feed in an Overby Ledger, stamps each event with a coordinate, and verifies a stamped feed |
 | Journal | `include/starlifter/journal.hpp` | Writes every coordinator input down before acting on it, so a restarted coordinator replays its way back to exactly where it was; every 1,000 records it swaps the history for a snapshot, so the journal stays short |
-| Tests | `tests/` | 1,321 checks, no framework, run under `ctest` |
+| Tests | `tests/` | 1,395 checks, no framework, run under `ctest` |
 
 What it is not: flight software. There is no radio, no real transport, no
 authentication, and only one coordinator, which can restart but has no
@@ -155,9 +155,17 @@ cmp fleet.otf1.jsonl restarted.otf1.jsonl
   a snapshot is the same as a restart from the full history; CI checks that
   too. Over the twenty-minute demo the journal ends at about 9 KB compacting
   every 50 records, against about 400 KB never compacted.
-- **The snapshot still grows with the work.** It holds every task ever
-  submitted and the whole event feed, so it grows with completed work, though
-  no longer with every status and tick.
+- **Finished tasks are let go.** An hour after a task completes, or fails for
+  good, the coordinator keeps only its id, so a repeated submit is still
+  refused and a late report about it is still understood. Work queued, on
+  offer, active or in doubt is never let go, and nothing on the wire changes:
+  CI runs the demo retiring after a minute (`--retire-after 60`) and checks
+  that the wire log and the feed match the run that keeps everything.
+- **What still grows is the public record.** The snapshot holds the whole
+  event feed, one id for each finished task and one key for each recorded
+  event. Over four hours and 120 tasks in the tests it comes to about 47 KB
+  retiring, against about 89 KB keeping every task; about 43 KB of the 47 is
+  the feed.
 
 The details are in
 [`docs/fleet-coordination.md`](docs/fleet-coordination.md#a-restarted-coordinator).
@@ -303,10 +311,11 @@ tier ever sits in a pod's own safety-critical fault path. Neither is built.
 - **Coordinator failover.** A coordinator can restart from its journal, but
   there is no second one to take over while it is down, and the journal is
   only as safe as the disk it is on.
-- **Retiring finished work.** The journal is compacted, but the coordinator
-  never forgets a finished task or a recorded event, so its snapshot grows
-  with the work done. Moving finished work to the ledger and out of the
-  coordinator's memory would bound that too.
+- **Moving the feed out of the coordinator.** Finished tasks are let go, but
+  the coordinator still keeps the whole event feed, and an id and an event key
+  for each finished task, so its snapshot grows slowly with the work done.
+  Handing the feed to the ledger once it is recorded there would bound that
+  too.
 - **Releasing an in-doubt task.** Deciding that a silent node's task should
   go to another node anyway is a judgement about risk. That belongs to the
   advisory layer and a human, and there is no cancel message to back it.

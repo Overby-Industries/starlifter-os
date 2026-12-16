@@ -23,7 +23,9 @@ const char* toString(TaskPhase value) {
 Coordinator::Coordinator(CoordinatorConfig config) : config_(std::move(config)) {}
 
 bool Coordinator::submit(const Task& task) {
-    if (task.id.empty() || taskIndex_.count(task.id) != 0) return false;
+    if (task.id.empty() || taskIndex_.count(task.id) != 0 || retired_.count(task.id) != 0) {
+        return false;
+    }
     taskIndex_[task.id] = tasks_.size();
     TaskRecord record;
     record.task = task;
@@ -92,7 +94,7 @@ void Coordinator::onStatus(const StatusPacket& status, TimeMs now) {
     node.awaitingStatus = false;
     heard(node, now);
 
-    reconcile(node, status);
+    reconcile(node, status, now);
 }
 
 void Coordinator::onHeartbeat(const HeartbeatPacket& heartbeat, TimeMs now) {
@@ -172,27 +174,31 @@ void Coordinator::onEvent(const EventPacket& event, const std::string& text, Tim
     TaskRecord* task = findTask(*event.taskId);
     if (task == nullptr || !holds(*task, known->second)) return;
     if (event.outcomeStatus == OutcomeStatus::Failed) {
-        fail(*task, known->second);
+        fail(*task, known->second, now);
     } else {
-        complete(*task, known->second);
+        complete(*task, known->second, now);
     }
 }
 
 // The node has sent a snapshot of itself. Bring the task picture into line
 // with it. Every transition here is driven by something the node said.
-void Coordinator::reconcile(NodeRecord& node, const StatusPacket& status) {
+void Coordinator::reconcile(NodeRecord& node, const StatusPacket& status, TimeMs now) {
     if (status.task) {
         TaskRecord* task = findTask(status.task->id);
         if (task != nullptr && holds(*task, node)) {
             switch (status.task->state) {
                 case TaskState::Active: task->phase = TaskPhase::Active; break;
-                case TaskState::Completed: complete(*task, node); break;
-                case TaskState::Failed: fail(*task, node); break;
+                case TaskState::Completed: complete(*task, node, now); break;
+                case TaskState::Failed: fail(*task, node, now); break;
             }
         } else if (status.task->state == TaskState::Active) {
-            conflicts_.insert(node.view.id + " is working on " + status.task->id +
-                              (task == nullptr ? ", which this coordinator never issued"
-                                               : ", which is not assigned to it"));
+            const char* why = ", which this coordinator never issued";
+            if (task != nullptr) {
+                why = ", which is not assigned to it";
+            } else if (retired_.count(status.task->id) != 0) {
+                why = ", which is already finished";
+            }
+            conflicts_.insert(node.view.id + " is working on " + status.task->id + why);
         }
         // A finished task that is already settled here is just the node
         // repeating its last outcome, as it is meant to.
@@ -209,7 +215,7 @@ void Coordinator::reconcile(NodeRecord& node, const StatusPacket& status) {
         // It took the task, and this snapshot is newer than its acceptance
         // (an older one would have been discarded as stale). It no longer
         // has the work -- a restart, most likely.
-        fail(*outstanding, node);
+        fail(*outstanding, node, now);
     } else if (outstanding->phase == TaskPhase::Offered &&
                status.timestamp > outstanding->acceptBy + config_.clockSkewMarginMs) {
         // Sent after the offer expired, and the task is not there. A node
@@ -222,16 +228,18 @@ void Coordinator::reconcile(NodeRecord& node, const StatusPacket& status) {
 // --------------------------------------------------------------------------
 // Task transitions
 
-void Coordinator::complete(TaskRecord& task, NodeRecord& node) {
+void Coordinator::complete(TaskRecord& task, NodeRecord& node, TimeMs now) {
     task.phase = TaskPhase::Completed;
+    task.finishedAt = now;
     node.view.assignedTaskId.clear();
 }
 
-void Coordinator::fail(TaskRecord& task, NodeRecord& node) {
+void Coordinator::fail(TaskRecord& task, NodeRecord& node, TimeMs now) {
     node.view.assignedTaskId.clear();
     ++task.attempts;
     if (task.attempts >= config_.maxAttempts) {
         task.phase = TaskPhase::Failed;  // nodeId stays: who failed it last
+        task.finishedAt = now;
     } else {
         task.phase = TaskPhase::Queued;
         task.nodeId.clear();
@@ -260,6 +268,33 @@ bool Coordinator::eligible(const NodeRecord& node, const TaskRecord& task) const
            !has(task.excluded, view.id);
 }
 
+// Let go of tasks that finished long enough ago. Only a finished task is
+// ever retired, and no node holds one (complete() and fail() clear it), so
+// nothing that is outstanding with the fleet is touched.
+void Coordinator::retireFinished(TimeMs now) {
+    if (config_.retireFinishedAfterMs <= 0) return;
+    const auto due = [&](const TaskRecord& task) {
+        return (task.phase == TaskPhase::Completed || task.phase == TaskPhase::Failed) &&
+               now - task.finishedAt >= config_.retireFinishedAfterMs;
+    };
+    if (std::none_of(tasks_.begin(), tasks_.end(), due)) return;
+
+    std::vector<TaskRecord> kept;
+    kept.reserve(tasks_.size());
+    for (TaskRecord& task : tasks_) {
+        if (!due(task)) {
+            kept.push_back(std::move(task));
+            continue;
+        }
+        retired_.insert(task.task.id);
+        if (task.phase == TaskPhase::Completed) ++retiredCompleted_;
+        else ++retiredFailed_;
+    }
+    tasks_ = std::move(kept);
+    taskIndex_.clear();
+    for (std::size_t i = 0; i < tasks_.size(); ++i) taskIndex_[tasks_[i].task.id] = i;
+}
+
 // --------------------------------------------------------------------------
 // The scheduler
 
@@ -274,6 +309,8 @@ std::vector<Outgoing> Coordinator::tick(TimeMs now) {
             view.contact = Contact::Lost;
         }
     }
+
+    retireFinished(now);
 
     if (!lastHeartbeatAt_ || now - *lastHeartbeatAt_ >= config_.heartbeatIntervalMs) {
         HeartbeatPacket heartbeat;
@@ -347,6 +384,10 @@ std::vector<TaskView> Coordinator::tasks() const {
     return views;
 }
 
+bool Coordinator::retired(const std::string& id) const {
+    return retired_.count(id) != 0;
+}
+
 std::optional<TaskView> Coordinator::task(const std::string& id) const {
     const auto found = taskIndex_.find(id);
     if (found == taskIndex_.end()) return std::nullopt;
@@ -366,6 +407,9 @@ FleetSummary Coordinator::summary() const {
             case TaskPhase::Failed: ++s.failed; break;
         }
     }
+    s.completed += retiredCompleted_;
+    s.failed += retiredFailed_;
+    s.retired = retiredCompleted_ + retiredFailed_;
     for (const auto& entry : nodes_) {
         if (entry.second.view.contact == Contact::InContact) ++s.nodesInContact;
         else ++s.nodesLost;

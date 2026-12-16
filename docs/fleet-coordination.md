@@ -297,6 +297,38 @@ links fail (principle 3), and work submitted to it waits. When it is back
 its first tick marks every node it has not heard from lost, which moves no
 work, and their next statuses bring it up to date.
 
+### Letting go of finished work
+
+A task that has completed, or failed `maxAttempts` times, is finished: no
+node holds it, and nothing more will be done with it. Once it has been
+finished for `retireFinishedAfterMs` (an hour by default; `0` keeps every
+task), the next tick retires it. The coordinator drops the task and keeps
+its id, and counts it in the summary's completed or failed totals as before.
+
+Only finished work goes. A task that is queued, on offer, active or in doubt
+is never retired, however old it is, because a node may still be working on
+it or about to report it. What the coordinator keeps of a retired task is
+enough to treat it as it always did:
+
+- **A second submit with its id is refused**, as it was before.
+- **A status saying a node is working on it is a conflict** ("which is
+  already finished"), the same as a status about a task that was never
+  issued. Nothing is sent and nothing moves.
+- **A late `event` for it is recorded once.** The record of which events are
+  already in the feed is kept whole, so an event held on board through a
+  long outage still lands in the feed, and a repeat of it does not.
+- **A late `ack` for it is ignored**, as one for an unknown task is.
+
+None of this changes a packet: a coordinator that retires after a minute
+sends exactly what one that keeps everything sends. The feed is not touched;
+it is the public record.
+
+`retireFinishedAfterMs` is part of the configuration a journal is written
+under, so a journal is refused under a different value. A journal written
+before retiring existed reads as `0`. A saved state records when each task
+finished and which tasks were retired; a state saved before that (version 1)
+still loads, as a coordinator that has retired nothing.
+
 ### Things that should not happen
 
 A node reporting work on a task that is assigned to another node, or that
@@ -384,6 +416,10 @@ Each of these is listed under "Not Built Yet" in the [README](../README.md).
 | A restart from a snapshot is a restart from the full history | `tests/journal_tests.cpp`: "a coordinator restarted from a compacted journal is the one the full history gives", compacting after 1, 7, 100 and 1,000 records, restarting at four instants, and down for two minutes; CI repeats it with the journal in a file |
 | A compacted journal stays short | `tests/journal_tests.cpp`: "a compacted journal stays short however long the coordinator runs" |
 | A snapshot keeps the whole picture | `tests/coordinator_tests.cpp`: "a saved state keeps every part of the coordinator's picture, and refuses a stored doubt"; `tests/journal_tests.cpp`: "a coordinator's saved state loads back exactly, and damaged state is refused" |
+| Only finished work is let go | `tests/coordinator_tests.cpp`: "a finished task is let go of after a while; its id, its count and its record stay"; "work on offer, active or in doubt is never retired; work failed for good is"; "retired tasks are kept in a saved state, and a state saved before retiring still loads" |
+| Retiring changes nothing on the wire | `tests/journal_tests.cpp`: "retiring finished tasks changes nothing sent, and a restart retires them just the same", restarting at three instants from a full and a compacted journal; CI repeats it with the simulation |
+| A late event for a retired task is recorded once | `tests/coordinator_tests.cpp`: "an event held through a long outage still goes on the record after its task is retired" |
+| The coordinator holds only recent and unfinished tasks | `tests/journal_tests.cpp`: "over hours of steady work, the coordinator holds only recent and unfinished tasks" |
 | Compaction never loses the journal | `tests/journal_tests.cpp`: "a compaction that cannot be written leaves the old journal whole, and a half-written one is ignored"; "a snapshot is accepted only straight after begin, and only if it loads" |
 | An event feed is recorded once, dated when it happened, and checkable | `tests/ledger_feed_tests.cpp`: a real feed from a fleet with an outage and a fault is published, stamped and verified; replaying it records nothing twice |
 | An altered event, or a lifted token, does not verify | `tests/ledger_feed_tests.cpp`: "a stamped event that was altered, or a token lifted from another, does not verify" |

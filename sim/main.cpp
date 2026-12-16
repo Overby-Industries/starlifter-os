@@ -8,7 +8,7 @@
 //
 // Usage:
 //   starlifter_fleet_sim [--log FILE] [--feed FILE] [--journal FILE]
-//                        [--compact-every RECORDS]
+//                        [--compact-every RECORDS] [--retire-after SECONDS]
 //                        [--restart-at SECONDS [--down-for SECONDS]] [--quiet]
 //
 //   --log FILE    write every packet put on the wire, one per line (JSON
@@ -22,6 +22,10 @@
 //                 replace the journal with a snapshot of the coordinator once
 //                 it has this many records past the last one (default 1000;
 //                 0 lets it grow for the whole run)
+//   --retire-after SECONDS
+//                 let the coordinator forget a finished task this long after
+//                 it finished, keeping only its id (default 3600, longer than
+//                 the run; 0 never retires)
 //   --restart-at SECONDS
 //                 stop the coordinator that far into the run and start it
 //                 again from its journal
@@ -138,6 +142,7 @@ int main(int argc, char** argv) {
     TimeMs restartAfter = 0;
     TimeMs downFor = 0;
     JournalOptions journalOptions;
+    CoordinatorConfig config;
     bool quiet = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
@@ -148,6 +153,9 @@ int main(int argc, char** argv) {
             journalPath = argv[++i];
         } else if (std::strcmp(argv[i], "--compact-every") == 0 && i + 1 < argc &&
                    count(argv[i + 1], journalOptions.compactAfterRecords)) {
+            ++i;
+        } else if (std::strcmp(argv[i], "--retire-after") == 0 && i + 1 < argc &&
+                   seconds(argv[i + 1], config.retireFinishedAfterMs)) {
             ++i;
         } else if (std::strcmp(argv[i], "--restart-at") == 0 && i + 1 < argc &&
                    seconds(argv[i + 1], restartAfter)) {
@@ -161,7 +169,7 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: %s [--log FILE] [--feed FILE] [--journal FILE]\n"
-                         "       [--compact-every RECORDS]\n"
+                         "       [--compact-every RECORDS] [--retire-after SECONDS]\n"
                          "       [--restart-at SECONDS [--down-for SECONDS]] [--quiet]\n",
                          argv[0]);
             return 2;
@@ -180,7 +188,7 @@ int main(int argc, char** argv) {
         }
         journal = std::move(file);
     }
-    FleetSim fleet({}, start, kTick, std::move(journal), journalOptions);
+    FleetSim fleet(config, start, kTick, std::move(journal), journalOptions);
 
     // Low Earth orbit: half a second each way through a relay.
     fleet.addNode(pod("A1", NodeType::Reclaimer, "orbital-demo-1", Zone::LEO,
@@ -265,6 +273,13 @@ int main(int argc, char** argv) {
                 previous = line;
             }
         }
+        for (auto& entry : taskLine) {
+            if (entry.second != "retired" && fleet.coordinator().retired(entry.first)) {
+                std::printf("  %s  %s  retired, only its id is kept\n", at.c_str(),
+                            entry.first.c_str());
+                entry.second = "retired";
+            }
+        }
     }
 
     const Coordinator& coordinator = fleet.coordinator();
@@ -303,6 +318,10 @@ int main(int argc, char** argv) {
     std::printf("  tasks      %d completed, %d in doubt, %d active, %d offered, %d queued, %d failed\n",
                 summary.completed, summary.inDoubt, summary.active, summary.offered,
                 summary.queued, summary.failed);
+    if (summary.retired > 0) {
+        std::printf("             %d finished task(s) retired, not listed above\n",
+                    summary.retired);
+    }
     std::printf("  nodes      %d in contact, %d lost\n", summary.nodesInContact, summary.nodesLost);
     std::printf("  record     %d events, %.1f kg processed, %.1f kg toward ODCI\n", summary.events,
                 summary.processedKg, summary.odciKg);

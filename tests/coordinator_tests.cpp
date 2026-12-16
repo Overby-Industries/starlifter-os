@@ -621,6 +621,191 @@ void test_saved_state_keeps_everything() {
     }
 }
 
+// A state saved by the version before tasks were retired: node A1, T-1
+// completed by it, T-2 queued (no node can process). Kept as written then.
+const char* const kVersion1State = R"v1(starlifter-coordinator-state 1
+2 1 1739887500000
+1
+2:A1 0 0 0 0: 0 0 0 1 0 0 1739887502000 0 0: 1739887502000 3 0 0 1739887500000
+2
+321:{"version":"OTF-1","kind":"assignment","timestamp":"1970-01-01T00:00:00Z","source":{"id":"fleet-coordinator","role":"coordinator"},"destination":"fleet-coordinator","seq":0,"task":{"id":"T-1","action":"capture","location":{"zone":"LEO"},"target":{"objectType":"fragment","mass_kg":5.2}},"acceptBy":"1970-01-01T00:00:00Z"} 4 2:A1 1739887510000 0 0
+321:{"version":"OTF-1","kind":"assignment","timestamp":"1970-01-01T00:00:00Z","source":{"id":"fleet-coordinator","role":"coordinator"},"destination":"fleet-coordinator","seq":0,"task":{"id":"T-2","action":"process","location":{"zone":"LEO"},"target":{"objectType":"regolith","mass_kg":5.2}},"acceptBy":"1970-01-01T00:00:00Z"} 0 0: 0 0 0
+0
+0
+0
+0 0 0 0 0
+)v1";
+
+Coordinator retiring(TimeMs after, int maxAttempts = 3) {
+    CoordinatorConfig config;
+    config.retireFinishedAfterMs = after;
+    config.maxAttempts = maxAttempts;
+    return Coordinator(config);
+}
+
+void test_finished_tasks_are_retired() {
+    TEST("a finished task is let go of after a while; its id, its count and its record stay");
+
+    Coordinator c = retiring(kMinute);
+    tell(c, snapshot("A1", kT0, 1));
+    c.submit(makeTask("T-1"));
+    c.submit(makeTask("T-2", TaskAction::Process));  // nobody here can process: stays queued
+    CHECK_EQ(offers(c, kT0).size(), std::size_t(1));
+    answer(c, "A1", "T-1", kT0 + kSecond, 2);
+    c.receive(completionEvent("A1", "T-1", kT0 + 2 * kSecond), kT0 + 2 * kSecond);
+    CHECK(phase(c, "T-1") == TaskPhase::Completed);
+
+    c.tick(kT0 + 61 * kSecond);  // finished 59 s ago: still listed
+    CHECK(c.task("T-1").has_value() && !c.retired("T-1"));
+    c.tick(kT0 + 62 * kSecond);  // a minute: retired
+    CHECK(!c.task("T-1").has_value());
+    CHECK(c.retired("T-1"));
+    CHECK_EQ(c.tasks().size(), std::size_t(1));
+    FleetSummary s = c.summary();
+    CHECK(s.completed == 1 && s.retired == 1 && s.queued == 1);
+    CHECK_EQ(c.feed().size(), std::size_t(1));  // the public record is kept whole
+
+    // The same task cannot be run twice by submitting it again.
+    CHECK(!c.submit(makeTask("T-1")));
+
+    // Word about it afterwards changes nothing: a repeated event is not
+    // counted again, a status that still shows it finished is the node
+    // repeating itself, and a late answer to its offer is just late.
+    c.receive(completionEvent("A1", "T-1", kT0 + 2 * kSecond), kT0 + 70 * kSecond);
+    CHECK_EQ(c.feed().size(), std::size_t(1));
+    tell(c, holding("A1", kT0 + 71 * kSecond, 3, "T-1", TaskState::Completed));
+    answer(c, "A1", "T-1", kT0 + 72 * kSecond, 4);
+    CHECK(c.conflicts().empty());
+
+    // A node that says it is working on it is a conflict, named as such.
+    tell(c, holding("A1", kT0 + 73 * kSecond, 5, "T-1", TaskState::Active));
+    CHECK_EQ(c.conflicts().size(), std::size_t(1));
+    CHECK(!c.conflicts().empty() &&
+          c.conflicts().begin()->find("already finished") != std::string::npos);
+
+    // Queued work is never retired, however old.
+    c.tick(kT0 + 10 * 60 * kMinute);
+    CHECK(phase(c, "T-2") == TaskPhase::Queued);
+}
+
+void test_only_finished_work_is_retired() {
+    TEST("work on offer, active or in doubt is never retired; work failed for good is");
+
+    Coordinator c = retiring(kMinute, 1);
+    tell(c, snapshot("A1", kT0, 1));
+    tell(c, snapshot("A2", kT0, 1));
+    c.submit(makeTask("T-doubt"));
+    c.submit(makeTask("T-fail"));
+    std::map<std::string, std::string> holder;
+    for (const auto& offer : offers(c, kT0)) holder[offer.task.id] = offer.destination;
+    CHECK_EQ(holder.size(), std::size_t(2));
+    answer(c, holder["T-doubt"], "T-doubt", kT0 + 100, 2);
+    answer(c, holder["T-fail"], "T-fail", kT0 + 100, 2);
+    tell(c, holding(holder["T-fail"], kT0 + kSecond, 3, "T-fail", TaskState::Failed));
+    CHECK(phase(c, "T-fail") == TaskPhase::Failed);
+
+    // The node holding T-doubt goes silent; the other keeps reporting.
+    // T-fail failed for good at kT0 + 1 s, so it goes a minute after that.
+    TimeMs failRetiredAt = 0;
+    for (TimeMs t = kT0 + 5 * kSecond; t < kT0 + 3 * kMinute; t += 5 * kSecond) {
+        tell(c, snapshot(holder["T-fail"], t, static_cast<std::uint64_t>(t - kT0)));
+        c.tick(t);
+        if (failRetiredAt == 0 && c.retired("T-fail")) failRetiredAt = t;
+    }
+    CHECK(phase(c, "T-doubt") == TaskPhase::InDoubt);
+    CHECK(c.retired("T-fail") && !c.retired("T-doubt"));
+    CHECK_EQ(failRetiredAt, kT0 + kMinute + 5 * kSecond);
+    c.tick(kT0 + 10 * 60 * kMinute);
+    CHECK(phase(c, "T-doubt") == TaskPhase::InDoubt);
+    const FleetSummary s = c.summary();
+    CHECK(s.failed == 1 && s.retired == 1 && s.inDoubt == 1);
+
+    // With retiring turned off, nothing ever goes.
+    Coordinator keeping = retiring(0);
+    tell(keeping, snapshot("A1", kT0, 1));
+    keeping.submit(makeTask("T-1"));
+    offers(keeping, kT0);
+    answer(keeping, "A1", "T-1", kT0 + 100, 2);
+    tell(keeping, holding("A1", kT0 + kSecond, 3, "T-1", TaskState::Completed));
+    keeping.tick(kT0 + 10 * 60 * kMinute);
+    CHECK(phase(keeping, "T-1") == TaskPhase::Completed && !keeping.retired("T-1"));
+}
+
+void test_a_late_event_for_a_retired_task_is_recorded_once() {
+    TEST("an event held through a long outage still goes on the record after its task is retired");
+
+    Coordinator c = retiring(kMinute);
+    tell(c, snapshot("A1", kT0, 1));
+    c.submit(makeTask("T-1"));
+    offers(c, kT0);
+    answer(c, "A1", "T-1", kT0 + 100, 2);
+    // The node's status says it finished; its event is held on board.
+    tell(c, holding("A1", kT0 + kSecond, 3, "T-1", TaskState::Completed));
+    c.tick(kT0 + 5 * kMinute);
+    CHECK(c.retired("T-1"));
+    CHECK(c.feed().empty());
+
+    c.receive(completionEvent("A1", "T-1", kT0 + kSecond), kT0 + 6 * kMinute);
+    c.receive(completionEvent("A1", "T-1", kT0 + kSecond), kT0 + 6 * kMinute);
+    CHECK_EQ(c.feed().size(), std::size_t(1));
+    CHECK(c.summary().processedKg > 5.0 && c.summary().processedKg < 5.5);
+}
+
+void test_retired_tasks_survive_a_saved_state() {
+    TEST("retired tasks are kept in a saved state, and a state saved before retiring still loads");
+
+    Coordinator c = retiring(kMinute);
+    tell(c, snapshot("A1", kT0, 1));
+    c.submit(makeTask("T-1"));
+    c.submit(makeTask("T-2"));
+    offers(c, kT0);
+    answer(c, "A1", "T-1", kT0 + 100, 2);
+    tell(c, holding("A1", kT0 + kSecond, 3, "T-1", TaskState::Completed));
+    c.tick(kT0 + 30 * kSecond);  // T-1 finished, not yet retired; T-2 offered
+    std::string why;
+    Coordinator half = retiring(kMinute);
+    CHECK(half.loadState(c.saveState(), &why));
+    // The loaded one retires T-1 when the original does: it knows when T-1 finished.
+    c.tick(kT0 + 61 * kSecond);
+    half.tick(kT0 + 61 * kSecond);
+    CHECK(c.retired("T-1") && half.retired("T-1"));
+    CHECK_EQ(half.saveState(), c.saveState());
+
+    Coordinator loaded = retiring(kMinute);
+    CHECK(loaded.loadState(c.saveState(), &why));
+    CHECK(loaded.retired("T-1") && !loaded.submit(makeTask("T-1")));
+    CHECK_EQ(loaded.summary().completed, 1);
+
+    // Damaged: a retired id that is also a kept task, or counts that do not add up.
+    std::string both = c.saveState();
+    const std::size_t at = both.rfind("3:T-1 ");
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos) {
+        both.replace(at, 6, "3:T-2 ");
+        Coordinator target;
+        CHECK(!target.loadState(both, &why));
+        CHECK(why.find("both retired and kept") != std::string::npos);
+    }
+    std::string counts = c.saveState();
+    const std::size_t tail = counts.rfind(" 1 0\n");
+    CHECK(tail != std::string::npos);
+    if (tail != std::string::npos) {
+        counts.replace(tail, 5, " 1 1\n");
+        Coordinator target;
+        CHECK(!target.loadState(counts, &why));
+    }
+
+    // Version 1, from before retiring: it loads, and is saved again as version 2.
+    Coordinator old;
+    CHECK(old.loadState(kVersion1State, &why));
+    CHECK(phase(old, "T-1") == TaskPhase::Completed);
+    CHECK(phase(old, "T-2") == TaskPhase::Queued);
+    CHECK(old.saveState().rfind("starlifter-coordinator-state 2\n", 0) == 0);
+    Coordinator again;
+    CHECK(again.loadState(old.saveState(), &why));
+    CHECK_EQ(again.saveState(), old.saveState());
+}
+
 }  // namespace
 
 void runCoordinatorTests() {
@@ -642,4 +827,8 @@ void runCoordinatorTests() {
     test_a_time_past_year_9999_is_malformed();
     test_conflicts_are_reported_not_acted_on();
     test_saved_state_keeps_everything();
+    test_finished_tasks_are_retired();
+    test_only_finished_work_is_retired();
+    test_a_late_event_for_a_retired_task_is_recorded_once();
+    test_retired_tasks_survive_a_saved_state();
 }

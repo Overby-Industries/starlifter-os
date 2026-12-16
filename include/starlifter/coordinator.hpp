@@ -29,6 +29,14 @@
 // exactly where it is. Deciding to release one anyway is a judgement about
 // risk, which is what the advisory layer and a human are for -- not a
 // scheduler.
+//
+// Finished work is let go of. A task that is completed, or has failed for
+// good, is kept in full for retireFinishedAfterMs so it can still be seen,
+// and is then retired: the coordinator forgets the task and keeps only its
+// id. The id is enough to refuse the same task if it is submitted again, and
+// to recognise a node that later claims to be working on it. Retiring never
+// touches work that is queued, on offer, active or in doubt, and it changes
+// nothing the coordinator sends.
 
 #include <cstdint>
 #include <limits>
@@ -61,6 +69,10 @@ struct CoordinatorConfig {
 
     // A task that has failed this many times is not offered again.
     int maxAttempts = 3;
+
+    // How long a finished task (completed, or failed for good) stays in
+    // tasks() before it is retired and only its id is kept. 0 never retires.
+    TimeMs retireFinishedAfterMs = 60 * 60 * 1000;
 };
 
 enum class Contact { InContact, Lost };
@@ -114,6 +126,7 @@ struct FleetSummary {
     std::uint64_t stalePackets = 0;
     std::uint64_t ignoredPackets = 0;
     std::size_t conflicts = 0;
+    int retired = 0;             // finished tasks let go of; counted in completed or failed
 };
 
 // One packet for the transport to carry. An empty destination is a
@@ -127,7 +140,8 @@ class Coordinator {
 public:
     explicit Coordinator(CoordinatorConfig config = {});
 
-    // Add work to the queue. Returns false if a task with this id exists.
+    // Add work to the queue. Returns false if a task with this id exists,
+    // or once existed and has been retired.
     bool submit(const Task& task);
 
     // Hand the coordinator one packet that arrived from the fleet.
@@ -138,8 +152,9 @@ public:
     std::vector<Outgoing> tick(TimeMs now);
 
     std::vector<NodeView> nodes() const;       // ordered by id
-    std::vector<TaskView> tasks() const;       // in submission order
-    std::optional<TaskView> task(const std::string& id) const;
+    std::vector<TaskView> tasks() const;       // in submission order, retired tasks left out
+    std::optional<TaskView> task(const std::string& id) const;  // nothing once retired
+    bool retired(const std::string& id) const;
     FleetSummary summary() const;
 
     // Every completed-work event received, verbatim and in arrival order:
@@ -191,17 +206,19 @@ private:
         TimeMs acceptBy = 0;
         int attempts = 0;
         std::vector<std::string> excluded;  // nodes that said never to offer this again
+        TimeMs finishedAt = 0;              // when it was completed or failed for good
     };
 
     void onStatus(const StatusPacket& status, TimeMs now);
     void onHeartbeat(const HeartbeatPacket& heartbeat, TimeMs now);
     void onAck(const AckPacket& ack, TimeMs now);
     void onEvent(const EventPacket& event, const std::string& text, TimeMs now);
-    void reconcile(NodeRecord& node, const StatusPacket& status);
+    void reconcile(NodeRecord& node, const StatusPacket& status, TimeMs now);
 
     void heard(NodeRecord& node, TimeMs now);
-    void complete(TaskRecord& task, NodeRecord& node);
-    void fail(TaskRecord& task, NodeRecord& node);
+    void complete(TaskRecord& task, NodeRecord& node, TimeMs now);
+    void fail(TaskRecord& task, NodeRecord& node, TimeMs now);
+    void retireFinished(TimeMs now);
     void requeue(TaskRecord& task, NodeRecord& node);
     bool eligible(const NodeRecord& node, const TaskRecord& task) const;
     TaskRecord* findTask(const std::string& id);
@@ -215,6 +232,9 @@ private:
     std::map<std::string, NodeRecord> nodes_;        // ordered: scheduling is deterministic
     std::vector<TaskRecord> tasks_;
     std::map<std::string, std::size_t> taskIndex_;
+    std::set<std::string> retired_;              // ids of tasks finished and let go of
+    int retiredCompleted_ = 0;
+    int retiredFailed_ = 0;
 
     std::vector<std::string> feed_;
     std::set<std::string> recordedEvents_;
