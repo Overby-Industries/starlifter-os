@@ -7,12 +7,22 @@
 //   * a miner that goes silent for good just as it is offered work
 //
 // Usage:
-//   starlifter_fleet_sim [--log FILE] [--feed FILE] [--quiet]
+//   starlifter_fleet_sim [--log FILE] [--feed FILE] [--journal FILE]
+//                        [--restart-at SECONDS [--down-for SECONDS]] [--quiet]
 //
 //   --log FILE    write every packet put on the wire, one per line (JSON
 //                 Lines), for validation against the OTF-1 schema
 //   --feed FILE   write the completed-work events the coordinator received:
 //                 the public record a transparency dashboard would show
+//   --journal FILE
+//                 keep the coordinator's journal in FILE (replacing what is
+//                 there) instead of in memory
+//   --restart-at SECONDS
+//                 stop the coordinator that far into the run and start it
+//                 again from its journal
+//   --down-for SECONDS
+//                 how long it stays down first (default 0: a restart between
+//                 one step and the next, which must change nothing at all)
 //   --quiet       print only the final summary, not the timeline
 //
 // Exits non-zero if the run broke an invariant: a task recorded as done
@@ -20,9 +30,11 @@
 // packet on the wire that is not valid OTF-1.
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -94,21 +106,45 @@ const char* kindOf(const Packet& packet) {
     return "ack";
 }
 
+bool seconds(const char* text, TimeMs& out) {
+    char* end = nullptr;
+    const double value = std::strtod(text, &end);
+    if (end == text || *end != '\0' || !(value >= 0) || value > 1e9) return false;
+    out = static_cast<TimeMs>(value * 1000.0);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const char* logPath = nullptr;
     const char* feedPath = nullptr;
+    const char* journalPath = nullptr;
+    bool restart = false;
+    TimeMs restartAfter = 0;
+    TimeMs downFor = 0;
     bool quiet = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
             logPath = argv[++i];
         } else if (std::strcmp(argv[i], "--feed") == 0 && i + 1 < argc) {
             feedPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--journal") == 0 && i + 1 < argc) {
+            journalPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--restart-at") == 0 && i + 1 < argc &&
+                   seconds(argv[i + 1], restartAfter)) {
+            restart = true;
+            ++i;
+        } else if (std::strcmp(argv[i], "--down-for") == 0 && i + 1 < argc &&
+                   seconds(argv[i + 1], downFor)) {
+            ++i;
         } else if (std::strcmp(argv[i], "--quiet") == 0) {
             quiet = true;
         } else {
-            std::fprintf(stderr, "usage: %s [--log FILE] [--feed FILE] [--quiet]\n", argv[0]);
+            std::fprintf(stderr,
+                         "usage: %s [--log FILE] [--feed FILE] [--journal FILE]\n"
+                         "       [--restart-at SECONDS [--down-for SECONDS]] [--quiet]\n",
+                         argv[0]);
             return 2;
         }
     }
@@ -116,7 +152,16 @@ int main(int argc, char** argv) {
     TimeMs start = 0;
     parseTimestamp("2031-03-14T09:00:00Z", start);
 
-    FleetSim fleet({}, start, kTick);
+    std::unique_ptr<JournalStore> journal;
+    if (journalPath != nullptr) {
+        auto file = std::make_unique<FileJournal>(journalPath);
+        if (!file->truncate(0)) {
+            std::fprintf(stderr, "%s\n", file->error().c_str());
+            return 2;
+        }
+        journal = std::move(file);
+    }
+    FleetSim fleet({}, start, kTick, std::move(journal));
 
     // Low Earth orbit: half a second each way through a relay.
     fleet.addNode(pod("A1", NodeType::Reclaimer, "orbital-demo-1", Zone::LEO,
@@ -153,6 +198,7 @@ int main(int argc, char** argv) {
                                              ObjectType::Fragment, 3.1, "SIM-0009"));
 
     fleet.safeModeAt(start + 2 * kMinute, "A2");  // faults mid-task
+    if (restart) fleet.restartCoordinatorAt(start + restartAfter, downFor);
 
     std::printf("Starlifter OS fleet simulation\n");
     std::printf("start %s, %lld simulated minutes, %lld ms tick\n\n",
@@ -162,11 +208,24 @@ int main(int argc, char** argv) {
     // Run, narrating each change in the coordinator's picture of the fleet.
     std::map<std::string, std::string> taskLine;
     std::map<std::string, std::string> nodeLine;
+    bool wasRunning = true;
+    std::size_t restartsSeen = 0;
     if (!quiet) std::printf("Timeline (as the coordinator sees it)\n");
     while (fleet.now() < start + kRunFor) {
         fleet.step();
         if (quiet) continue;
         const std::string at = clock(fleet.now() - kTick - start);
+        if (wasRunning && !fleet.coordinatorRunning()) {
+            std::printf("  %s  coordinator stopped\n", at.c_str());
+        }
+        wasRunning = fleet.coordinatorRunning();
+        if (fleet.restarts().size() > restartsSeen) {
+            const JournalReplay& replay = fleet.restarts().back();
+            std::printf("  %s  coordinator started again from its journal: %zu inputs replayed "
+                        "(%zu submits, %zu packets, %zu ticks)\n",
+                        at.c_str(), replay.records, replay.submits, replay.receives, replay.ticks);
+            restartsSeen = fleet.restarts().size();
+        }
         for (const NodeView& node : fleet.coordinator().nodes()) {
             const std::string line = std::string(toString(node.contact)) + ", " + toString(node.mode);
             std::string& previous = nodeLine[node.id];
@@ -214,8 +273,9 @@ int main(int argc, char** argv) {
         if (decode(text, packet)) ++sentByKind[kindOf(packet)];
         else ++undecodable;
     }
-    std::printf("\nWire\n  %zu packets sent, %llu lost to outages\n ", fleet.wireLog().size(),
-                static_cast<unsigned long long>(fleet.packetsLost()));
+    std::printf("\nWire\n  %zu packets sent, %llu lost to outages%s\n ", fleet.wireLog().size(),
+                static_cast<unsigned long long>(fleet.packetsLost()),
+                restart ? " or while the coordinator was down" : "");
     for (const auto& entry : sentByKind) std::printf(" %s %d ", entry.first.c_str(), entry.second);
     std::printf("\n");
 
@@ -260,6 +320,12 @@ int main(int argc, char** argv) {
             return 2;
         }
         std::printf("event feed %s (%zu events)\n", feedPath, coordinator.feed().size());
+    }
+    if (journalPath != nullptr) std::printf("journal    %s\n", journalPath);
+    if (fleet.coordinatorUnrecorded() > 0) {
+        std::printf("\n%llu input(s) were not acted on because the journal would not take them\n",
+                    static_cast<unsigned long long>(fleet.coordinatorUnrecorded()));
+        broken = true;
     }
 
     if (broken) {

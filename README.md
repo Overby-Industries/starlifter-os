@@ -33,10 +33,12 @@ What is here:
 | Coordinator | `include/starlifter/coordinator.hpp` | Fleet-wide state, contact supervision, task scheduler |
 | Simulator | `include/starlifter/sim.hpp`, `sim/main.cpp` | Coordinator, nodes and delayed, interruptible links on a simulated clock |
 | Ledger recording | `include/starlifter/ledger_feed.hpp`, `sim/publish.cpp` | Records the event feed in an Overby Ledger, stamps each event with a coordinate, and verifies a stamped feed |
-| Tests | `tests/` | 424 checks, no framework, run under `ctest` |
+| Journal | `include/starlifter/journal.hpp` | Writes every coordinator input down before acting on it, so a restarted coordinator replays its way back to exactly where it was |
+| Tests | `tests/` | 1,262 checks, no framework, run under `ctest` |
 
 What it is not: flight software. There is no radio, no real transport, no
-authentication, and the coordinator keeps its state in memory. See
+authentication, and only one coordinator, which can restart but has no
+standby to take over while it is down. See
 [Not Built Yet](#not-built-yet).
 
 ## Quick Start
@@ -112,6 +114,44 @@ The stamped events are still valid OTF-1: the coordinate is an ordinary string i
 a field the schema already has. CI checks that, and checks that an altered event
 does not verify.
 
+## Restarting the Coordinator
+
+The coordinator keeps its state in memory and journals every input before it
+acts on it: each task submitted, each packet received, each tick. It is
+deterministic, so replaying the journal rebuilds it exactly. Without that, a
+restarted coordinator forgot every task it had issued, and the nodes still
+working on them showed up as conflicts.
+
+```bash
+# Restart it 70 s in, between one step and the next. The run is unchanged:
+# the wire log matches the unbroken run byte for byte. CI checks this.
+./build/starlifter_fleet_sim --quiet --log fleet.otf1.jsonl
+./build/starlifter_fleet_sim --quiet --restart-at 70 --journal coordinator.journal --log restarted.otf1.jsonl
+cmp fleet.otf1.jsonl restarted.otf1.jsonl
+
+# Take it down for two minutes instead. The fleet keeps working, work
+# submitted meanwhile waits, and when it is back nothing is lost or done twice.
+./build/starlifter_fleet_sim --restart-at 70 --down-for 120 --journal coordinator.journal
+```
+
+```
+  +01:10.0  coordinator stopped
+  +03:10.0  coordinator started again from its journal: 211 inputs replayed (8 submits, 63 packets, 140 ticks)
+```
+
+- **Nothing is acted on that is not on record.** If the journal will not take
+  a write, the input is not acted on. A crash between journaling an input and
+  sending what it caused looks to the fleet like lost packets, which the
+  protocol already recovers from.
+- **A record cut short by a crash is dropped.** Damage anywhere else, or a
+  journal written under a different configuration, is refused and left alone.
+- **Each record is synced to the device** before its input is acted on.
+- **The journal is not compacted.** It grows with every packet the
+  coordinator hears, and so does the time a restart takes.
+
+The details are in
+[`docs/fleet-coordination.md`](docs/fleet-coordination.md#a-restarted-coordinator).
+
 ## What the Simulation Shows
 
 `starlifter_fleet_sim` runs one coordinator and five nodes through twenty
@@ -185,6 +225,7 @@ starlifter-os/
 │   ├── local_control.hpp   # the seam to per-vehicle control
 │   ├── coordinator.hpp     # fleet state and scheduler
 │   ├── sim.hpp             # simulated pods, links and clock
+│   ├── journal.hpp         # write-ahead journal: a coordinator that survives a restart
 │   ├── ledger_feed.hpp     # publish an event feed through the ledger bridge, verify it
 │   └── wire.hpp            # the OTF-1 names the fleet layer uses
 ├── src/                    # implementations of the above
@@ -249,9 +290,12 @@ tier ever sits in a pod's own safety-critical fault path. Neither is built.
   sockets, no delay-tolerant networking.
 - **Authentication.** A node acts on any packet that names its configured
   coordinator. OTF-1 has no signature field.
-- **Coordinator persistence and failover.** State is in memory. A restarted
-  coordinator relearns the fleet from the next round of status packets but
-  has forgotten every task it issued.
+- **Coordinator failover.** A coordinator can restart from its journal, but
+  there is no second one to take over while it is down, and the journal is
+  only as safe as the disk it is on.
+- **Journal compaction.** The journal keeps every input since the start, so
+  it, and the time a restart takes, grow without limit. A snapshot that
+  replaces the journal up to a point is the obvious next step.
 - **Releasing an in-doubt task.** Deciding that a silent node's task should
   go to another node anyway is a judgement about risk. That belongs to the
   advisory layer and a human, and there is no cancel message to back it.

@@ -235,6 +235,46 @@ Packets arrive late, twice, and out of order.
   arrives. Otherwise a repeated packet would double the mass counted toward
   the cleanup index.
 
+### A restarted coordinator
+
+The coordinator holds its state in memory, and memory does not survive a
+restart. Before the journal, a restarted coordinator relearned the fleet
+from the next round of statuses but had forgotten every task it issued. Its
+nodes, still working, were then "working on a task this coordinator never
+issued": a conflict, and the queue was gone.
+
+`JournaledCoordinator` (`include/starlifter/journal.hpp`) fixes that by
+writing down every input before acting on it. There are only three: a task
+submitted, a packet received, a tick. The coordinator reads no clock and
+draws no random numbers, so those three determine everything it does. A
+restarted coordinator replays its journal and is the coordinator it was,
+down to the sequence number of its next packet and the deadline of every
+open offer. Restarting one between two simulator steps produces the same
+packets, byte for byte, as a run in which it never stopped.
+
+Write-ahead is what makes a crash at any instant safe:
+
+| Where it falls | What the replay believes | Why that is fine |
+|---|---|---|
+| After an input is journaled, before what it caused is sent | that the offers and heartbeat went out | to the fleet they are lost packets, and a lost offer is recovered from the node's next status after `acceptBy`, as above |
+| After a packet arrives, before it is journaled | that it never arrived | it is a lost packet; a status is superseded by the next one, and a node keeps reporting a finished task until it is settled |
+| In the middle of writing a record | that the record does not exist | the record was never acted on; restoring cuts it off the journal |
+
+What can never happen is the reverse, acting on something that is not on
+record. An input the journal will not take is not acted on and is counted
+as unrecorded; a tick that cannot be recorded is not taken.
+
+A journal is refused, and left as it is, if any record but the last is
+damaged, or if it was written under a different configuration: the same
+inputs under a different `maxAttempts` are a different history. A submitted
+task is stored as OTF-1, in an assignment addressed to the coordinator
+itself, so the fleet layer still has no codec of its own.
+
+While a coordinator is down, nodes carry on exactly as they do when their
+links fail (principle 3), and work submitted to it waits. When it is back
+its first tick marks every node it has not heard from lost, which moves no
+work, and their next statuses bring it up to date.
+
 ### Things that should not happen
 
 A node reporting work on a task that is assigned to another node, or that
@@ -291,8 +331,13 @@ packets arrive, not how far apart they arrive.
   drawn about an offer it then accepts. Nothing here measures or corrects
   skew.
 - **Senders are who they say they are.** There is no authentication.
-- **The coordinator does not restart.** Its state is in memory.
+- **The journal outlives the coordinator.** `FileJournal` syncs each record
+  to the device before the input is acted on. A restart rebuilds the
+  coordinator only if the journal is still there to read; if the disk goes
+  with the coordinator, so does its memory of the fleet.
 - **One coordinator.** A node is configured with a single coordinator id.
+  The journal lets one coordinator restart. It does not give a second one
+  something to take over from while the first is down.
 
 Each of these is listed under "Not Built Yet" in the [README](../README.md).
 
@@ -309,6 +354,11 @@ Each of these is listed under "Not Built Yet" in the [README](../README.md).
 | A returning node settles its own task | `tests/coordinator_tests.cpp`: "when a silent node is heard again, what it says decides the task" |
 | An outage mid-task loses nothing | `tests/fleet_tests.cpp`: "a node cut off mid-task finishes alone; the task is not duplicated or lost" |
 | Losing the coordinator does not halt the fleet | `tests/fleet_tests.cpp`: "with every link down at once, nodes keep working and the picture catches up" |
+| A restart from the journal changes nothing | `tests/journal_tests.cpp`: "a coordinator restarted from its journal carries on as if it had never stopped", at eight instants across a run; CI repeats it with the journal in a file |
+| Downtime loses nothing and duplicates nothing | `tests/journal_tests.cpp`: "a coordinator down for two minutes mid-task comes back and settles every task once" |
+| A crash between deciding and sending is a lost packet | `tests/journal_tests.cpp`: "offers journaled but never sent are recovered as lost offers, without a timer" |
+| A record cut short is dropped; damage is refused | `tests/journal_tests.cpp`: a journal cut at every byte restores to its last whole record; damaged and mismatched journals are refused and left alone |
+| Nothing is acted on that is not on record | `tests/journal_tests.cpp`: "an input the journal cannot take is not acted on" |
 | An event feed is recorded once, dated when it happened, and checkable | `tests/ledger_feed_tests.cpp`: a real feed from a fleet with an outage and a fault is published, stamped and verified; replaying it records nothing twice |
 | An altered event, or a lifted token, does not verify | `tests/ledger_feed_tests.cpp`: "a stamped event that was altered, or a token lifted from another, does not verify" |
 | The decoder and the schema agree | In `telemetry-protocol`, where the codec lives: its C++ tests and `tools/differential.py` |
