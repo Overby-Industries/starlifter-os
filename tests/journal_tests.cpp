@@ -71,10 +71,11 @@ std::string describe(const Coordinator& coordinator) {
 std::unique_ptr<FleetSim> eventful(std::optional<TimeMs> restartAt = std::nullopt,
                                    TimeMs downFor = 0, Recovery recovery = Recovery::FromJournal,
                                    std::unique_ptr<JournalStore> journal = nullptr,
-                                   JournalOptions options = {}, TimeMs runFor = 15 * kMinute) {
+                                   JournalOptions options = {}, TimeMs runFor = 15 * kMinute,
+                                   CoordinatorConfig config = {}) {
     NodeSpec cutOff = reclaimer("A1");
     cutOff.link.outages = {{kT0 + 30 * kSecond, kT0 + 150 * kSecond}};
-    auto fleet = std::make_unique<FleetSim>(CoordinatorConfig{}, kT0, kTick, std::move(journal), options);
+    auto fleet = std::make_unique<FleetSim>(config, kT0, kTick, std::move(journal), options);
     fleet->addNode(cutOff);
     fleet->addNode(reclaimer("A2"));
     fleet->addNode(reclaimer("A3", 40 * kSecond));
@@ -547,7 +548,8 @@ void test_a_state_round_trips_exactly() {
     CHECK_EQ(accepted, std::size_t(0));
     CHECK_EQ(target.saveState(), before);
     CHECK(!target.loadState(saved + "extra\n", &why));
-    CHECK(!target.loadState("starlifter-coordinator-state 2\n" + saved.substr(saved.find('\n') + 1), &why));
+    const std::string body = saved.substr(saved.find('\n') + 1);
+    CHECK(!target.loadState("starlifter-coordinator-state 3\n" + body, &why));
     std::string badEnum = saved;
     const std::size_t firstNode = badEnum.find('\n', badEnum.find('\n', badEnum.find('\n') + 1) + 1) + 1;
     const std::size_t typeAt = badEnum.find(' ', firstNode) + 1;  // the first node's type
@@ -673,6 +675,110 @@ void test_a_snapshot_out_of_place_is_refused() {
     CHECK(refuses(begin + encodeRecord(broken)));
 }
 
+CoordinatorConfig retireAfter(TimeMs after) {
+    CoordinatorConfig config;
+    config.retireFinishedAfterMs = after;
+    return config;
+}
+
+void test_retiring_changes_nothing_on_the_wire() {
+    TEST("retiring finished tasks changes nothing sent, and a restart retires them just the same");
+
+    const JournalOptions never = compactAfter(0);
+    const auto keeping = eventful(std::nullopt, 0, Recovery::FromJournal, nullptr, never,
+                                  15 * kMinute, retireAfter(0));
+    const auto retiring = eventful(std::nullopt, 0, Recovery::FromJournal, nullptr, never,
+                                   15 * kMinute, retireAfter(kMinute));
+    CHECK(retiring->wireLog() == keeping->wireLog());
+    CHECK(retiring->coordinator().feed() == keeping->coordinator().feed());
+    CHECK(retiring->coordinator().summary().retired > 0);
+    CHECK_EQ(retiring->coordinator().summary().completed,
+             keeping->coordinator().summary().completed);
+    CHECK(retiring->coordinator().tasks().size() < keeping->coordinator().tasks().size());
+
+    // Restarted at instants across the run, from a full journal or a compacted
+    // one, it is the coordinator that never stopped: same packets, same state.
+    std::size_t wrong = 0;
+    for (std::size_t every : {std::size_t(0), std::size_t(7)}) {
+        for (TimeMs at : {kT0 + 61 * kSecond, kT0 + 181 * kSecond, kT0 + 10 * kMinute}) {
+            const auto restarted = eventful(at, 0, Recovery::FromJournal, nullptr,
+                                            compactAfter(every), 15 * kMinute,
+                                            retireAfter(kMinute));
+            if (restarted->wireLog() != retiring->wireLog() ||
+                restarted->coordinator().saveState() != retiring->coordinator().saveState()) {
+                ++wrong;
+            }
+        }
+    }
+    CHECK_EQ(wrong, std::size_t(0));
+}
+
+void test_retiring_is_part_of_the_configuration() {
+    TEST("a journal is refused under another retiring time; one from before retiring restores");
+
+    MemoryJournal store;
+    {
+        JournaledCoordinator coordinator(retireAfter(kMinute), store);
+        coordinator.submit(makeTask("T-1"), kT0);
+    }
+    JournalReplay replay;
+    CHECK(!JournaledCoordinator::restore(retireAfter(2 * kMinute), store, &replay).has_value());
+    CHECK(replay.error.find("retireFinishedAfterMs") != std::string::npos);
+    CHECK(JournaledCoordinator::restore(retireAfter(kMinute), store).has_value());
+    // Turning retiring off leaves this coordinator's description a line short.
+    JournalReplay off;
+    CHECK(!JournaledCoordinator::restore(retireAfter(0), store, &off).has_value());
+    CHECK(off.error.find("retireFinishedAfterMs") != std::string::npos);
+
+    // A journal written before retiring existed has no retiring line. Under
+    // retireFinishedAfterMs = 0 it is the same configuration, so it restores.
+    MemoryJournal old;
+    {
+        JournaledCoordinator coordinator(retireAfter(0), old);
+        coordinator.submit(makeTask("T-1"), kT0);
+    }
+    CHECK(old.bytes().find("retireFinishedAfterMs") == std::string::npos);
+    CHECK(JournaledCoordinator::restore(retireAfter(0), old).has_value());
+    // The default retires after an hour, which that journal never did. Its
+    // description is a line shorter, and the refusal still names the line.
+    JournalReplay shorter;
+    CHECK(!JournaledCoordinator::restore(CoordinatorConfig{}, old, &shorter).has_value());
+    CHECK(shorter.error.find("retireFinishedAfterMs") != std::string::npos);
+}
+
+void test_a_long_run_keeps_only_unfinished_work() {
+    TEST("over hours of steady work, the coordinator holds only recent and unfinished tasks");
+
+    // One reclaimer, a new task every two minutes for four hours.
+    const auto run = [](TimeMs retire) {
+        auto fleet = std::make_unique<FleetSim>(retireAfter(retire), kT0, kTick);
+        fleet->addNode(reclaimer("A1"));
+        for (int i = 0; i < 120; ++i) {
+            fleet->submitAt(kT0 + i * 2 * kMinute, makeTask("T-" + std::to_string(i)));
+        }
+        fleet->runUntil(kT0 + 4 * 60 * kMinute + 5 * kMinute);
+        return fleet;
+    };
+    const auto keeping = run(0);
+    const auto retiring = run(10 * kMinute);
+
+    const FleetSummary kept = keeping->coordinator().summary();
+    const FleetSummary let = retiring->coordinator().summary();
+    CHECK_EQ(kept.completed, 120);
+    CHECK_EQ(let.completed, 120);
+    CHECK_EQ(keeping->coordinator().tasks().size(), std::size_t(120));
+    CHECK(retiring->coordinator().tasks().size() <= 6);  // the last ten minutes' worth
+    CHECK(retiring->wireLog() == keeping->wireLog());
+
+    // What is left growing is the public record and one id per task.
+    const std::size_t keptBytes = keeping->coordinator().saveState().size();
+    const std::size_t letBytes = retiring->coordinator().saveState().size();
+    std::size_t feedBytes = 0;
+    for (const std::string& event : retiring->coordinator().feed()) feedBytes += event.size();
+    CHECK(letBytes * 10 < keptBytes * 7);
+    CHECK(letBytes < feedBytes + 120 * 40 + 4000);
+}
+
 }  // namespace
 
 void runJournalTests() {
@@ -692,4 +798,7 @@ void runJournalTests() {
     test_a_state_round_trips_exactly();
     test_a_failed_compaction_keeps_the_old_journal();
     test_a_snapshot_out_of_place_is_refused();
+    test_retiring_changes_nothing_on_the_wire();
+    test_retiring_is_part_of_the_configuration();
+    test_a_long_run_keeps_only_unfinished_work();
 }

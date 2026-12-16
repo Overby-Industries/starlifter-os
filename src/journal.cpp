@@ -155,10 +155,14 @@ std::string firstDifference(const std::string& expected, const std::string& foun
     std::size_t a = 0;
     std::size_t b = 0;
     while (a < expected.size() || b < found.size()) {
-        const std::size_t aEnd = std::min(expected.find('\n', a), expected.size());
-        const std::size_t bEnd = std::min(found.find('\n', b), found.size());
-        const std::string lineA = expected.substr(a, aEnd - a);
-        const std::string lineB = found.substr(b, bEnd - b);
+        // One description can run out of lines before the other does; past
+        // its end it reads as an empty line.
+        const std::size_t aStart = std::min(a, expected.size());
+        const std::size_t bStart = std::min(b, found.size());
+        const std::size_t aEnd = std::min(expected.find('\n', aStart), expected.size());
+        const std::size_t bEnd = std::min(found.find('\n', bStart), found.size());
+        const std::string lineA = expected.substr(aStart, aEnd - aStart);
+        const std::string lineB = found.substr(bStart, bEnd - bStart);
         if (lineA != lineB) {
             return "the journal has \"" + lineB + "\", this coordinator has \"" + lineA + "\"";
         }
@@ -240,6 +244,11 @@ std::string describeConfig(const CoordinatorConfig& config) {
     out += "\nacceptWindowMs " + std::to_string(config.acceptWindowMs);
     out += "\nclockSkewMarginMs " + std::to_string(config.clockSkewMarginMs);
     out += "\nmaxAttempts " + std::to_string(config.maxAttempts);
+    // Written only when tasks are retired, so a journal from before
+    // retirement existed still restores, under retireFinishedAfterMs = 0.
+    if (config.retireFinishedAfterMs != 0) {
+        out += "\nretireFinishedAfterMs " + std::to_string(config.retireFinishedAfterMs);
+    }
     return out;
 }
 
