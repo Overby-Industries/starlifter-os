@@ -36,6 +36,7 @@ add_library(starlifter STATIC
     src/sim.cpp
     src/ledger_feed.cpp
     src/journal.cpp
+    src/coordinator_state.cpp
 )
 
 add_library(starlifter::starlifter ALIAS starlifter)

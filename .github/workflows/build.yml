@@ -75,6 +75,20 @@ jobs:
           ./build/starlifter_fleet_sim --quiet --restart-at 70 --down-for 120 --journal down.journal --log down.otf1.jsonl --feed down-feed.otf1.jsonl
           python telemetry-protocol/tools/validate.py down.otf1.jsonl down-feed.otf1.jsonl
 
+      # Compaction swaps the journal for a snapshot of the coordinator. A
+      # restart from a snapshot must give exactly what a restart from the full
+      # history gives, so compacting every few records, and never, must put the
+      # same packets on the wire and the same events in the feed.
+      - name: A restart from a compacted journal is the same as from the full one
+        run: |
+          ./build/starlifter_fleet_sim --quiet --restart-at 70 --journal compacted.journal --compact-every 7 --log compacted.otf1.jsonl
+          cmp fleet.otf1.jsonl compacted.otf1.jsonl
+
+          ./build/starlifter_fleet_sim --quiet --restart-at 70 --down-for 120 --journal full.journal --compact-every 0 --log full-down.otf1.jsonl --feed full-down-feed.otf1.jsonl
+          ./build/starlifter_fleet_sim --quiet --restart-at 70 --down-for 120 --journal short.journal --compact-every 7 --log short-down.otf1.jsonl --feed short-down-feed.otf1.jsonl
+          cmp full-down.otf1.jsonl short-down.otf1.jsonl
+          cmp full-down-feed.otf1.jsonl short-down-feed.otf1.jsonl
+
       # The coordinator's event feed is the public record. Record it in a
       # ledger, and check that what comes back is still OTF-1, that it verifies
       # against the ledger, and that an altered event does not.

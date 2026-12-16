@@ -8,6 +8,7 @@
 //
 // Usage:
 //   starlifter_fleet_sim [--log FILE] [--feed FILE] [--journal FILE]
+//                        [--compact-every RECORDS]
 //                        [--restart-at SECONDS [--down-for SECONDS]] [--quiet]
 //
 //   --log FILE    write every packet put on the wire, one per line (JSON
@@ -17,6 +18,10 @@
 //   --journal FILE
 //                 keep the coordinator's journal in FILE (replacing what is
 //                 there) instead of in memory
+//   --compact-every RECORDS
+//                 replace the journal with a snapshot of the coordinator once
+//                 it has this many records past the last one (default 1000;
+//                 0 lets it grow for the whole run)
 //   --restart-at SECONDS
 //                 stop the coordinator that far into the run and start it
 //                 again from its journal
@@ -32,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -106,6 +112,14 @@ const char* kindOf(const Packet& packet) {
     return "ack";
 }
 
+bool count(const char* text, std::size_t& out) {
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(text, &end, 10);
+    if (end == text || *end != '\0' || *text == '-' || value > 1000000000ULL) return false;
+    out = static_cast<std::size_t>(value);
+    return true;
+}
+
 bool seconds(const char* text, TimeMs& out) {
     char* end = nullptr;
     const double value = std::strtod(text, &end);
@@ -123,6 +137,7 @@ int main(int argc, char** argv) {
     bool restart = false;
     TimeMs restartAfter = 0;
     TimeMs downFor = 0;
+    JournalOptions journalOptions;
     bool quiet = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
@@ -131,6 +146,9 @@ int main(int argc, char** argv) {
             feedPath = argv[++i];
         } else if (std::strcmp(argv[i], "--journal") == 0 && i + 1 < argc) {
             journalPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--compact-every") == 0 && i + 1 < argc &&
+                   count(argv[i + 1], journalOptions.compactAfterRecords)) {
+            ++i;
         } else if (std::strcmp(argv[i], "--restart-at") == 0 && i + 1 < argc &&
                    seconds(argv[i + 1], restartAfter)) {
             restart = true;
@@ -143,6 +161,7 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: %s [--log FILE] [--feed FILE] [--journal FILE]\n"
+                         "       [--compact-every RECORDS]\n"
                          "       [--restart-at SECONDS [--down-for SECONDS]] [--quiet]\n",
                          argv[0]);
             return 2;
@@ -161,7 +180,7 @@ int main(int argc, char** argv) {
         }
         journal = std::move(file);
     }
-    FleetSim fleet({}, start, kTick, std::move(journal));
+    FleetSim fleet({}, start, kTick, std::move(journal), journalOptions);
 
     // Low Earth orbit: half a second each way through a relay.
     fleet.addNode(pod("A1", NodeType::Reclaimer, "orbital-demo-1", Zone::LEO,
@@ -221,9 +240,10 @@ int main(int argc, char** argv) {
         wasRunning = fleet.coordinatorRunning();
         if (fleet.restarts().size() > restartsSeen) {
             const JournalReplay& replay = fleet.restarts().back();
-            std::printf("  %s  coordinator started again from its journal: %zu inputs replayed "
+            std::printf("  %s  coordinator started again from its journal: %s%zu inputs replayed "
                         "(%zu submits, %zu packets, %zu ticks)\n",
-                        at.c_str(), replay.records, replay.submits, replay.receives, replay.ticks);
+                        at.c_str(), replay.fromSnapshot ? "a snapshot, then " : "", replay.records,
+                        replay.submits, replay.receives, replay.ticks);
             restartsSeen = fleet.restarts().size();
         }
         for (const NodeView& node : fleet.coordinator().nodes()) {
@@ -321,7 +341,15 @@ int main(int argc, char** argv) {
         }
         std::printf("event feed %s (%zu events)\n", feedPath, coordinator.feed().size());
     }
-    if (journalPath != nullptr) std::printf("journal    %s\n", journalPath);
+    if (journalPath != nullptr) {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(journalPath, error);
+        if (error) {
+            std::printf("journal    %s\n", journalPath);
+        } else {
+            std::printf("journal    %s (%llu bytes)\n", journalPath, static_cast<unsigned long long>(size));
+        }
+    }
     if (fleet.coordinatorUnrecorded() > 0) {
         std::printf("\n%llu input(s) were not acted on because the journal would not take them\n",
                     static_cast<unsigned long long>(fleet.coordinatorUnrecorded()));

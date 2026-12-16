@@ -1,3 +1,5 @@
+#include <map>
+
 #include "check.hpp"
 #include "support.hpp"
 
@@ -513,6 +515,79 @@ void test_conflicts_are_reported_not_acted_on() {
     CHECK(f.coordinator.task("T-1") && f.coordinator.task("T-1")->nodeId == "A1");
 }
 
+void test_saved_state_keeps_everything() {
+    TEST("a saved state keeps every part of the coordinator's picture, and refuses a stored doubt");
+
+    // A coordinator with a little of everything: an offer refused for now,
+    // a node excluded for good, a conflict, stale and malformed packets, a
+    // recorded completion, and nodes in and out of contact.
+    Coordinator c;
+    tell(c, snapshot("A1", kT0, 1));
+    tell(c, snapshot("A2", kT0, 1));
+    tell(c, snapshot("A3", kT0, 1));
+    c.submit(makeTask("T-1"));
+    c.submit(makeTask("T-2"));
+    c.submit(makeTask("T-3"));
+    const auto sent = offers(c, kT0);
+    CHECK_EQ(sent.size(), std::size_t(3));
+    std::map<std::string, std::string> holder;
+    for (const auto& offer : sent) holder[offer.task.id] = offer.destination;
+    answer(c, holder["T-1"], "T-1", kT0 + 100, 2, RejectReason::Busy);
+    answer(c, holder["T-2"], "T-2", kT0 + 100, 2, RejectReason::Unsupported);
+    answer(c, holder["T-3"], "T-3", kT0 + 100, 2);
+    answer(c, holder["T-3"] == "A1" ? "A2" : "A1", "T-3", kT0 + 200, 3);  // not its offer
+    c.receive(completionEvent(holder["T-3"], "T-3", kT0 + 300), kT0 + 300);
+    c.receive(completionEvent(holder["T-3"], "T-3", kT0 + 300), kT0 + 400);  // a repeat
+    c.receive("{ nope", kT0 + 400);
+    tell(c, snapshot("A4", kT0 + 25 * kSecond, 1));
+    c.tick(kT0 + 25 * kSecond);  // A1 to A3 have now been silent too long
+
+    CHECK(c.summary().stalePackets > 0 && c.summary().malformedPackets > 0 && !c.conflicts().empty());
+    std::size_t lost = 0;
+    for (const NodeView& node : c.nodes()) lost += node.contact == Contact::Lost ? 1 : 0;
+    CHECK_EQ(lost, std::size_t(3));
+
+    const std::string saved = c.saveState();
+    Coordinator loaded;
+    std::string why;
+    CHECK(loaded.loadState(saved, &why));
+    CHECK_EQ(loaded.saveState(), saved);
+
+    // From here the two behave alike, packet for packet: the nodes come
+    // back, the excluded node is never asked again, the busy one waits for
+    // its next status.
+    bool same = true;
+    TimeMs t = kT0 + 26 * kSecond;
+    for (int round = 0; round < 40; ++round, t += kSecond) {
+        for (const char* id : {"A1", "A2", "A3", "A4"}) {
+            const std::string status = encode(snapshot(id, t, static_cast<std::uint64_t>(10 + round)));
+            c.receive(status, t);
+            loaded.receive(status, t);
+        }
+        if (packetsOf(c.tick(t)) != packetsOf(loaded.tick(t))) same = false;
+    }
+    CHECK(same);
+    CHECK_EQ(loaded.saveState(), c.saveState());
+
+    // A task in doubt is worked out when asked, never stored. A state that
+    // says otherwise did not come from saveState and is refused.
+    Coordinator held;
+    tell(held, snapshot("A1", kT0, 1));
+    held.submit(makeTask("T-1"));
+    offers(held, kT0);
+    answer(held, "A1", "T-1", kT0 + 100, 2);
+    std::string text = held.saveState();
+    const std::string active = " " + std::to_string(static_cast<int>(TaskPhase::Active)) + " 2:A1 ";
+    const std::size_t at = text.find(active);
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos) {
+        text[at + 1] = static_cast<char>('0' + static_cast<int>(TaskPhase::InDoubt));
+        Coordinator target;
+        CHECK(!target.loadState(text, &why));
+        CHECK(why.find("doubt") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 void runCoordinatorTests() {
@@ -532,4 +607,5 @@ void runCoordinatorTests() {
     test_a_node_that_drops_its_task_has_failed_it();
     test_bad_packets_are_counted_and_dropped();
     test_conflicts_are_reported_not_acted_on();
+    test_saved_state_keeps_everything();
 }

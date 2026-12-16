@@ -87,9 +87,9 @@ enum class Recovery {
 class FleetSim {
 public:
     // The coordinator journals every input to `journal`, or to a journal in
-    // memory if none is given.
+    // memory if none is given, and compacts it as `journalOptions` says.
     FleetSim(CoordinatorConfig config, TimeMs start, TimeMs tickMs,
-             std::unique_ptr<JournalStore> journal = nullptr);
+             std::unique_ptr<JournalStore> journal = nullptr, JournalOptions journalOptions = {});
 
     void addNode(const NodeSpec& spec);
 
@@ -117,6 +117,7 @@ public:
     const JournalStore& journal() const { return *journal_; }
     const std::vector<JournalReplay>& restarts() const { return restarts_; }
     std::uint64_t coordinatorUnrecorded() const { return coordinator_.unrecorded(); }
+    const JournaledCoordinator& journaledCoordinator() const { return coordinator_; }
     const Node& node(const std::string& id) const;
     SimulatedPod& pod(const std::string& id);
 
@@ -157,6 +158,7 @@ private:
     void superviseCoordinator();
 
     CoordinatorConfig config_;
+    JournalOptions journalOptions_;
     std::unique_ptr<JournalStore> journal_;
     JournaledCoordinator coordinator_;
     std::vector<Restart> pendingRestarts_;

@@ -70,10 +70,11 @@ std::string describe(const Coordinator& coordinator) {
 // fleet tests' eventful scenario, with a restart wherever one is asked for.
 std::unique_ptr<FleetSim> eventful(std::optional<TimeMs> restartAt = std::nullopt,
                                    TimeMs downFor = 0, Recovery recovery = Recovery::FromJournal,
-                                   std::unique_ptr<JournalStore> journal = nullptr) {
+                                   std::unique_ptr<JournalStore> journal = nullptr,
+                                   JournalOptions options = {}, TimeMs runFor = 15 * kMinute) {
     NodeSpec cutOff = reclaimer("A1");
     cutOff.link.outages = {{kT0 + 30 * kSecond, kT0 + 150 * kSecond}};
-    auto fleet = std::make_unique<FleetSim>(CoordinatorConfig{}, kT0, kTick, std::move(journal));
+    auto fleet = std::make_unique<FleetSim>(CoordinatorConfig{}, kT0, kTick, std::move(journal), options);
     fleet->addNode(cutOff);
     fleet->addNode(reclaimer("A2"));
     fleet->addNode(reclaimer("A3", 40 * kSecond));
@@ -81,8 +82,14 @@ std::unique_ptr<FleetSim> eventful(std::optional<TimeMs> restartAt = std::nullop
     fleet->submitAt(kT0 + 3 * kMinute, makeTask("T-6"));
     fleet->safeModeAt(kT0 + 20 * kSecond, "A2");
     if (restartAt) fleet->restartCoordinatorAt(*restartAt, downFor, recovery);
-    fleet->runUntil(kT0 + 15 * kMinute);
+    fleet->runUntil(kT0 + runFor);
     return fleet;
+}
+
+JournalOptions compactAfter(std::size_t records) {
+    JournalOptions options;
+    options.compactAfterRecords = records;
+    return options;
 }
 
 std::size_t recordsFor(const Coordinator& coordinator, const std::string& taskId) {
@@ -390,7 +397,9 @@ void test_a_file_journal_outlives_the_coordinator() {
         auto rebuilt = JournaledCoordinator::restore({}, reader, &replay);
         CHECK(rebuilt.has_value());
         if (rebuilt) CHECK(describe(rebuilt->coordinator()) == expected);
-        CHECK(replay.ticks > 1000);
+        // The run's 1,800 ticks were compacted into a snapshot along the way.
+        CHECK(replay.fromSnapshot);
+        CHECK(replay.ticks < 1000);
     }
 
     // A crash mid-write leaves a record cut short. Restoring cuts it off the
@@ -423,6 +432,247 @@ void test_a_file_journal_outlives_the_coordinator() {
     std::filesystem::remove(path, ignored);
 }
 
+void test_a_compacted_journal_restores_the_same_coordinator() {
+    TEST("a coordinator restarted from a compacted journal is the one the full history gives");
+
+    JournalOptions never = compactAfter(0);
+    const auto unbroken = eventful(std::nullopt, 0, Recovery::FromJournal, nullptr, never);
+
+    // Compact after every record, after a handful, and after many. Restart
+    // at instants across the run. Each run must still be the unbroken one.
+    std::size_t wrong = 0;
+    std::uint64_t compactions = 0;
+    for (std::size_t every : {std::size_t(1), std::size_t(7), std::size_t(100), std::size_t(1000)}) {
+        for (TimeMs at : {kT0 + 1500, kT0 + 61 * kSecond, kT0 + 181 * kSecond, kT0 + 10 * kMinute}) {
+            const auto restarted = eventful(at, 0, Recovery::FromJournal, nullptr, compactAfter(every));
+            if (restarted->wireLog() != unbroken->wireLog() ||
+                describe(restarted->coordinator()) != describe(unbroken->coordinator()) ||
+                restarted->restarts().size() != 1 || !restarted->restarts()[0].ok) {
+                ++wrong;
+            }
+            compactions += restarted->journaledCoordinator().compactions();
+        }
+    }
+    CHECK_EQ(wrong, std::size_t(0));
+    CHECK(compactions > 100);
+
+    // And with two minutes down, compacting all the while.
+    const auto down = eventful(kT0 + 70 * kSecond, 2 * kMinute, Recovery::FromJournal, nullptr,
+                               compactAfter(7));
+    const auto downFull = eventful(kT0 + 70 * kSecond, 2 * kMinute, Recovery::FromJournal, nullptr,
+                                   never);
+    CHECK(down->restarts()[0].fromSnapshot);
+    CHECK(!downFull->restarts()[0].fromSnapshot);
+    CHECK(down->wireLog() == downFull->wireLog());
+    CHECK(describe(down->coordinator()) == describe(downFull->coordinator()));
+}
+
+void test_the_journal_stays_short() {
+    TEST("a compacted journal stays short however long the coordinator runs");
+
+    JournalOptions never = compactAfter(0);
+    std::size_t full30 = 0;
+    std::size_t full120 = 0;
+    std::size_t compacted30 = 0;
+    std::size_t compacted120 = 0;
+    {
+        auto store = std::make_unique<MemoryJournal>();
+        const MemoryJournal* journal = store.get();
+        const auto fleet = eventful(std::nullopt, 0, Recovery::FromJournal, std::move(store), never,
+                                    30 * kMinute);
+        full30 = journal->bytes().size();
+    }
+    {
+        auto store = std::make_unique<MemoryJournal>();
+        const MemoryJournal* journal = store.get();
+        const auto fleet = eventful(std::nullopt, 0, Recovery::FromJournal, std::move(store), never,
+                                    120 * kMinute);
+        full120 = journal->bytes().size();
+    }
+    {
+        auto store = std::make_unique<MemoryJournal>();
+        const MemoryJournal* journal = store.get();
+        const auto fleet = eventful(std::nullopt, 0, Recovery::FromJournal, std::move(store), {},
+                                    30 * kMinute);
+        compacted30 = journal->bytes().size();
+    }
+    {
+        auto store = std::make_unique<MemoryJournal>();
+        const MemoryJournal* journal = store.get();
+        const auto fleet = eventful(std::nullopt, 0, Recovery::FromJournal, std::move(store), {},
+                                    120 * kMinute);
+        compacted120 = journal->bytes().size();
+        CHECK(fleet->journaledCoordinator().recordsSinceCompaction() < 1000);
+    }
+    // Uncompacted, four times the run is about four times the journal.
+    CHECK(full120 > 3 * full30);
+    // Compacted, it is bounded by the records between compactions, plus the
+    // state, which here stops growing once the work is done.
+    CHECK(compacted120 < full30);
+    CHECK(compacted120 < 2 * compacted30 + 1);
+    CHECK(compacted120 * 10 < full120);
+}
+
+void test_a_state_round_trips_exactly() {
+    TEST("a coordinator's saved state loads back exactly, and damaged state is refused");
+
+    const auto fleet = eventful(std::nullopt, 0, Recovery::FromJournal, nullptr, compactAfter(0),
+                                4 * kMinute);
+    const Coordinator& original = fleet->coordinator();
+    const std::string saved = original.saveState();
+
+    Coordinator loaded;
+    std::string why;
+    CHECK(loaded.loadState(saved, &why));
+    CHECK_EQ(loaded.saveState(), saved);
+    CHECK(describe(loaded) == describe(original));
+
+    // From here on the two must behave identically.
+    Coordinator copy = original;
+    bool same = true;
+    for (TimeMs t = fleet->now(); t < fleet->now() + 2 * kMinute; t += kTick) {
+        if (packetsOf(loaded.tick(t)) != packetsOf(copy.tick(t))) same = false;
+    }
+    CHECK(same);
+
+    // Cut short anywhere, or with a field changed to nonsense, it is refused
+    // and the coordinator loading it is left as it was.
+    Coordinator target;
+    target.submit(makeTask("T-keep"));
+    const std::string before = target.saveState();
+    std::size_t accepted = 0;
+    for (std::size_t cut = 0; cut < saved.size(); cut += 7) {
+        if (target.loadState(saved.substr(0, cut))) ++accepted;
+    }
+    CHECK_EQ(accepted, std::size_t(0));
+    CHECK_EQ(target.saveState(), before);
+    CHECK(!target.loadState(saved + "extra\n", &why));
+    CHECK(!target.loadState("starlifter-coordinator-state 2\n" + saved.substr(saved.find('\n') + 1), &why));
+    std::string badEnum = saved;
+    const std::size_t firstNode = badEnum.find('\n', badEnum.find('\n', badEnum.find('\n') + 1) + 1) + 1;
+    const std::size_t typeAt = badEnum.find(' ', firstNode) + 1;  // the first node's type
+    badEnum[typeAt] = '9';
+    CHECK(!target.loadState(badEnum, &why));
+    CHECK(why.find("node type") != std::string::npos);
+    CHECK_EQ(target.saveState(), before);
+}
+
+void test_a_failed_compaction_keeps_the_old_journal() {
+    TEST("a compaction that cannot be written leaves the old journal whole, and a half-written one is ignored");
+
+    MemoryJournal store;
+    JournaledCoordinator coordinator({}, store, compactAfter(0));
+    coordinator.submit(makeTask("T-1"), kT0);
+    for (int i = 0; i < 5; ++i) coordinator.tick(kT0 + i * kTick);
+    const std::string before = store.bytes();
+
+    store.refuseWrites = true;
+    CHECK(!coordinator.compact(kT0 + 3 * kSecond));
+    CHECK_EQ(coordinator.compactionFailures(), std::uint64_t(1));
+    store.refuseWrites = false;
+    CHECK(store.bytes() == before);
+    auto restored = JournaledCoordinator::restore({}, store);
+    CHECK(restored.has_value());
+    if (restored) CHECK(describe(restored->coordinator()) == describe(coordinator.coordinator()));
+
+    CHECK(coordinator.compact(kT0 + 3 * kSecond));
+    const JournalReading reading = readJournal(store.bytes());
+    CHECK(reading.ok && reading.records.size() == 2);
+    CHECK(reading.records.size() == 2 && reading.records[1].kind == JournalRecord::Kind::Snapshot);
+
+    // A file compaction that died before its rename leaves a .compacting
+    // file beside the journal. The journal itself is untouched, and the next
+    // compaction writes over the leftover.
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path path = std::filesystem::temp_directory_path() /
+                                       ("starlifter-compact-test-" + std::to_string(stamp) + ".journal");
+    std::error_code ignored;
+    {
+        FileJournal file(path.string());
+        JournaledCoordinator onDisk({}, file, compactAfter(0));
+        onDisk.submit(makeTask("T-1"), kT0);
+        onDisk.tick(kT0);
+        std::FILE* leftover = std::fopen((path.string() + ".compacting").c_str(), "wb");
+        CHECK(leftover != nullptr);
+        if (leftover != nullptr) {
+            std::fputs("begin 0 3\nhal", leftover);
+            std::fclose(leftover);
+        }
+    }
+    {
+        FileJournal file(path.string());
+        JournalReplay replay;
+        auto again = JournaledCoordinator::restore({}, file, &replay, compactAfter(0));
+        CHECK(again.has_value() && replay.submits == 1 && !replay.fromSnapshot);
+        if (again) {
+            CHECK(again->compact(kT0 + kSecond));
+            CHECK(!std::filesystem::exists(path.string() + ".compacting"));
+            again->tick(kT0 + 2 * kSecond);
+        }
+    }
+    {
+        FileJournal file(path.string());
+        JournalReplay replay;
+        auto third = JournaledCoordinator::restore({}, file, &replay);
+        CHECK(third.has_value() && replay.fromSnapshot && replay.ticks == 1);
+        if (third) CHECK(third->coordinator().task("T-1").has_value());
+    }
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(path.string() + ".compacting", ignored);
+}
+
+void test_a_snapshot_out_of_place_is_refused() {
+    TEST("a snapshot is accepted only straight after begin, and only if it loads");
+
+    MemoryJournal store;
+    JournaledCoordinator coordinator({}, store, compactAfter(0));
+    coordinator.submit(makeTask("T-1"), kT0);
+    coordinator.tick(kT0);
+    CHECK(coordinator.compact(kT0));
+    const std::string compacted = store.bytes();
+    const JournalReading reading = readJournal(compacted);
+    CHECK(reading.ok && reading.records.size() == 2);
+    if (!reading.ok || reading.records.size() != 2) return;
+
+    const std::string begin = encodeRecord(reading.records[0]);
+    const std::string snapshot = encodeRecord(reading.records[1]);
+    const std::string tick = encodeRecord({JournalRecord::Kind::Tick, kT0 + kSecond, ""});
+
+    const auto refuses = [](const std::string& bytes) {
+        MemoryJournal damaged;
+        damaged.append(bytes);
+        JournalReplay replay;
+        return !JournaledCoordinator::restore({}, damaged, &replay).has_value() && !replay.error.empty();
+    };
+    CHECK(!refuses(begin + snapshot + tick));
+    CHECK(refuses(begin + tick + snapshot));
+    CHECK(refuses(begin + snapshot + snapshot));
+    // A restored coordinator keeps counting from where the journal stands:
+    // the records it replayed count toward the next compaction.
+    {
+        MemoryJournal counted;
+        {
+            JournaledCoordinator first({}, counted, compactAfter(10));
+            for (int i = 0; i < 6; ++i) first.tick(kT0 + i * kTick);
+            CHECK_EQ(first.compactions(), std::uint64_t(0));
+        }
+        auto second = JournaledCoordinator::restore({}, counted, nullptr, compactAfter(10));
+        CHECK(second.has_value());
+        if (second) {
+            CHECK_EQ(second->recordsSinceCompaction(), std::size_t(6));
+            for (int i = 6; i < 9; ++i) second->tick(kT0 + i * kTick);
+            CHECK_EQ(second->compactions(), std::uint64_t(0));
+            second->tick(kT0 + 9 * kTick);
+            CHECK_EQ(second->compactions(), std::uint64_t(1));
+            CHECK_EQ(second->recordsSinceCompaction(), std::size_t(0));
+        }
+    }
+
+    JournalRecord broken = reading.records[1];
+    broken.payload = broken.payload.substr(0, broken.payload.size() / 2);
+    CHECK(refuses(begin + encodeRecord(broken)));
+}
+
 }  // namespace
 
 void runJournalTests() {
@@ -437,4 +687,9 @@ void runJournalTests() {
     test_an_unwritable_journal_stops_the_coordinator();
     test_a_journal_is_otf1_and_says_what_it_holds();
     test_a_file_journal_outlives_the_coordinator();
+    test_a_compacted_journal_restores_the_same_coordinator();
+    test_the_journal_stays_short();
+    test_a_state_round_trips_exactly();
+    test_a_failed_compaction_keeps_the_old_journal();
+    test_a_snapshot_out_of_place_is_refused();
 }
